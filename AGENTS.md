@@ -5,17 +5,24 @@
 
 ## Project Overview
 
-libBIDS.sh is a single-file Bash library (>= 4.3) for parsing BIDS (Brain Imaging
-Data Structure) datasets into a **TSV** (tab-separated) table. It provides
-filtering, column extraction, row iteration, and JSON sidecar/metadata processing
-for neuroimaging data. The design follows a pipeline pattern: functions accept a
-TSV string and return a processed TSV string.
+libBIDS.sh is a single-file Bash library (≥ 4.3, ~3260 lines) for parsing BIDS
+(Brain Imaging Data Structure) datasets into **TSV** (tab-separated) tables. It
+provides filtering, inspection, column extraction, row iteration, `.bidsignore`
+handling, and JSON sidecar / BIDS Inheritance Principle processing for
+neuroimaging data.
 
 **Key characteristics:**
-- Bash library (about 1500 lines), functional/pipeline style
-- AWK-based data processing for TSV filtering and column operations
-- Extensible custom entity support via JSON configurations
-- Zero-dependency core (`jq` optional, for JSON features and custom entities)
+- Single-file Bash library, sourcing-safe (does not enable `set -euo pipefail` or
+  mutate caller `shopt` / `IFS` / unprefixed globals when sourced)
+- Dual pipeline interface: all TSV functions accept a string argument, `-`, or
+  piped stdin (`|`), with uniform `libBIDSsh_table_*` names and backwards-compatible
+  legacy aliases
+- POSIX AWK data processing (runs on `gawk`, `mawk`, BSD `original-awk`, and
+  `gawk --posix`)
+- Extensible custom entity support via JSON configurations (`--custom-entities`,
+  `LIBBIDSSH_CUSTOM_DIR`, or `custom/*.json`)
+- Zero-dependency core (`jq` optional, needed only for JSON object loading,
+  inherited JSON merging, custom entity files, and `generate_entity_patterns.sh`)
 
 ## Architecture & Data Flow
 
@@ -25,44 +32,66 @@ The entire library lives in `libBIDS.sh`. There is no build step — source the 
 or run it directly.
 
 ```
-Directory tree → filename parsing → TSV table → filtering / extraction / iteration
+Directory tree → filename parsing → TSV table → filtering / linking / extraction / iteration
                      ↓                   ↓
-          suffix+extension         AWK processing
-              glob match           (column/row ops)
+          suffix+extension         POSIX AWK / Bash
+              glob match         (string arg or stdin)
 ```
 
 ### Core Parsing Flow
 
-1. **Pattern matching**: a Bash extended-glob pattern `*_<suffix><extension>`
-   selects files by schema suffix and extension only. Entity tokens are not
-   checked during matching (permissive matching). Also matched: suffix-only
-   sidecars (`T1w.json`), and `participants`/`samples`/`phenotype/*` `.tsv`/`.json`
-   at the dataset (or derivatives pipeline) root. `find -L` lists the candidates;
-   it follows symlinked directories and does not go into `.ds`/`.mefd`/`.ome.zarr`.
-2. **Filename parsing**: regex-based entity extraction into associative arrays.
-   The extension is the longest schema extension at the end of the filename
-   (fallback: all after the first `.`). Tokens with a core column key (`path`,
-   `datatype`, `derivatives`, `suffix`, `extension`) are ignored.
-3. **JSON sidecar matching**: exact filename matching only (no inheritance
-   resolution).
-4. **Output**: TSV table with columns `derivatives`, `datatype`, one column per
-   BIDS entity, `suffix`, `extension`, `path`.
+1. **Pattern matching**: Bash extended-glob patterns select files by schema +
+   derivative suffixes and extensions (permissive entity matching). Also matched:
+   suffix-only sidecars (`T1w.json`), core/table files (`dataset_description.json`,
+   `genetic_info.json`, `participants`/`samples`/`phenotype/*` `.tsv`/`.json` at
+   dataset or `derivatives/<pipeline>/` root), directory recordings (`.ds`,
+   `.mefd`, `.ome.zarr`, and BTI/4D `*_meg/` under `meg/`), and MEG
+   `*_headshape.*`. `find -L` follows symlinked directories, skips non-recording
+   directories (`! -type d -print0`) while keeping broken symlinks (e.g.
+   unretrieved DataLad/git-annex objects), and prunes `.*` plus default opaque
+   directories when defaults are active and `.bidsignore` has no user `!`
+   negation.
+2. **Filename parsing**: `libBIDSsh_parse_filename` (and zero-subshell core
+   `_libBIDSsh_parse_filename_core`) extracts entities into an associative array.
+   Extension is the longest schema/derivative extension at the end of the filename
+   (fallback: all after the first `.`, or `NA` when extensionless). Derivative
+   pipeline roots (`derivatives/<pipe>/`) get `datatype=NA`. Tokens with a core
+   column key (`path`, `datatype`, `derivatives`, `suffix`, `extension`) are
+   ignored.
+3. **JSON sidecar matching**: `libBIDSsh_table_link_json` (alias for
+   `libBIDSsh_extension_json_rows_to_column_json_path`) matches by exact
+   directory + filename stem (`path` minus `.<extension>`) by default, or resolves
+   most-specific inherited sidecars within the same dataset/derivative pipeline
+   with `--inherit`. `libBIDSsh_json_resolve_sidecars` and
+   `libBIDSsh_json_load_inherited` expose the full ordered sidecar chain and
+   merged metadata.
+4. **Output**: 43-column standard TSV (`derivatives`, `datatype`, 35 schema
+   entities + 3 derivative entities `from`/`to`/`mode`, custom entities,
+   `suffix`, `extension`, `path`).
 
 ### Pipeline (typical order)
 
-1. **Parse**: `libBIDSsh_parse_bids_to_table` — BIDS directory → TSV (honors
-   `.bidsignore` by default; `--no-bidsignore` / `--no-default-ignores` to opt out)
-2. *(optional)* `libBIDSsh_apply_bidsignore` — drop rows excluded by `.bidsignore`
-3. *(optional)* `libBIDSsh_extension_json_rows_to_column_json_path` — link JSON sidecars
-4. *(optional)* `libBIDSsh_drop_na_columns` — remove all-NA columns
-5. **Filter**: `libBIDSsh_table_filter` — keep columns / filter rows / drop NA
-6. **Extract**: `libBIDSsh_table_column_to_array` — column → Bash array
-7. **Iterate**: `libBIDSsh_table_iterator` — row-by-row with sorting
+Functions work both with variable assignment and with Unix pipes (`|`):
+
+```bash
+libBIDSsh_parse_bids_to_table path/to/dataset \
+  | libBIDSsh_table_link_json --inherit \
+  | libBIDSsh_table_drop_na_columns \
+  | libBIDSsh_table_filter -e "suffix:bold" -e "extension:nii.gz"
+```
+
+1. **Parse**: `libBIDSsh_parse_bids_to_table` — BIDS directory → TSV
+2. *(optional)* `libBIDSsh_table_apply_bidsignore` (`libBIDSsh_apply_bidsignore`)
+3. *(optional)* `libBIDSsh_table_link_json` (`libBIDSsh_extension_json_rows_to_column_json_path`) `[--inherit]`
+4. *(optional)* `libBIDSsh_table_drop_na_columns` (`libBIDSsh_drop_na_columns`)
+5. **Filter / Inspect**: `libBIDSsh_table_filter`, `libBIDSsh_table_row_count`, `libBIDSsh_table_columns`
+6. **Extract**: `libBIDSsh_table_column_to_array` — column → Bash indexed array
+7. **Iterate**: `libBIDSsh_table_iterator` (use `--var <table_var>` to avoid per-row argument copying) + `libBIDSsh_table_iterator_reset`
 
 ## Column Naming Convention (CRITICAL)
 
 BIDS nomenclature (per `schema.json`, `objects.entities`) distinguishes three things
-per entity — get these right:
+per entity:
 
 | concept              | schema source     | example   | used as            |
 |----------------------|-------------------|-----------|--------------------|
@@ -70,78 +99,107 @@ per entity — get these right:
 | entity **name**      | object key        | `subject` | **table column**   |
 | entity display name  | `.display_name`   | `Subject` | not used here      |
 
-Table columns use the entity **name** (the long form), not the entity **key** (the
-short token used in filenames):
+Table columns use the entity **name** (long form), not the entity **key** (short
+filename token): `sub` → `subject`, `ses` → `session`, `acq` → `acquisition`,
+`rec` → `reconstruction`, `dir` → `direction`, `task` → `task`, `run` → `run`,
+plus derivative entities `from`, `to`, `mode`.
 
-| entity key | column name (entity name) |
-|------------|---------------------------|
-| `sub`      | `subject`                 |
-| `ses`      | `session`                 |
-| `acq`      | `acquisition`             |
-| `rec`      | `reconstruction`          |
-| `dir`      | `direction`               |
-| `task`     | `task` (same)             |
-| `run`      | `run` (same)              |
+**Unified Column Resolution:** Across **all** table functions (`libBIDSsh_table_filter`,
+`libBIDSsh_table_column_to_array`, `libBIDSsh_table_iterator`,
+`libBIDSsh_table_link_json`, `libBIDSsh_table_apply_bidsignore`,
+`libBIDSsh_table_columns`), header lookup is:
+- Case-sensitive
+- Header name checked before 1-based numeric index (`1..NF`, supported in
+  `table_filter`, `table_column_to_array`, and `table_iterator` sort keys)
+- First column wins on duplicate header names
 
-When passing column names to `--columns`, `--row-filter`, `--drop-na`, sort keys,
-or `libBIDSsh_table_column_to_array`, use the entity **name** (e.g. `subject`).
-Passing an entity key like `sub` does not match (it is neither a known column name
-nor a numeric index). `libBIDSsh_table_filter` then prints an error to stderr and
-returns 1. Numeric (1-based) column indices are also accepted.
+Passing an entity key like `sub` does not match and returns an error (`1` in
+`table_filter`/`table_column_to_array`, `2` in `table_iterator`).
 
-### Core table structure
+### Core Table Structure
 
-Each row is one file. Columns:
-- `derivatives` — pipeline name if under a `derivatives/` folder, else `NA`;
-  the innermost pipeline for nested `derivatives/a/derivatives/b/...` (`b`)
-- `datatype` — BIDS datatype (`anat`, `func`, `dwi`, ...); `NA` at the dataset root
-- Both are computed from the path **relative to the dataset root**, so directories
-  above the root (e.g. `/data/derivatives/study/`) have no effect.
-- BIDS entities — `subject`, `session`, `task`, `acquisition`, `run`, ...; each value
-  is the full `<key>-<label>` pair (`sub-01`, `run-1`), not the bare label (`01`)
-- `suffix` — file suffix (`bold`, `T1w`, `dwi`, ...); for a core or table file
-  (`dataset_description.json`, `participants.*`, `samples.*`, `phenotype/*`) the
-  whole stem (e.g. `participants`, `dataset_description`)
-- `extension` — file extension **without** the leading dot (`nii.gz`, `json`); the
-  BIDS schema (`objects.extensions[].value`) writes it with the dot (`.nii.gz`)
-- `path` — full file path
-- *(optional)* `json_path` — added by `..._json_rows_to_column_json_path`
+Each row is one file (or directory recording). Standard header has 43 columns:
+- `derivatives` — innermost pipeline name under `derivatives/<pipeline>/`, else `NA`
+- `datatype` — BIDS datatype directory (`anat`, `func`, ..., `phenotype`), else `NA`
+  (`derivatives/<pipeline>/` roots always have `datatype=NA`)
+- Both are computed relative to the dataset root, so parent dirs above the root
+  have no effect.
+- 35 BIDS schema entities + 3 derivative entities (`from`, `to`, `mode`) + any
+  custom entities; values hold the full `<key>-<label>` token (`sub-01`, `run-1`).
+- `suffix` — file suffix (`bold`, `T1w`, `xfm`, `timeseries`, `pial`, ...), or full
+  stem for core/table files (`dataset_description`, `genetic_info`, `participants`,
+  `samples`, `phenotype/<name>`).
+- `extension` — file extension without leading dot (`nii.gz`, `json`, `func.gii`,
+  `surf.gii`, `h5`, `csv`), or `NA` when extensionless (e.g. BTI/4D `*_meg/` dirs).
+- `path` — file path.
+- *(optional)* `json_path` — added by `libBIDSsh_table_link_json`.
 
-Values are written without escapes. A path that contains a tab or a newline breaks
-the TSV structure (a tab moves the columns, a newline splits the row).
+Values are written without escapes. A path containing a literal tab or newline
+breaks TSV structure.
 
-### Public API (8 functions)
+### Public API (14 functions + 3 uniform aliases = 17 `libBIDSsh_*` entry points)
 
-- `libBIDSsh_parse_bids_to_table` — core BIDS parser, main entry point (honors
-  `.bidsignore` by default; `--no-bidsignore` / `--no-default-ignores` flags)
-- `libBIDSsh_table_filter` — AWK-based TSV filtering (columns, rows, drop-na, invert)
-- `libBIDSsh_drop_na_columns` — remove columns whose values are all `NA`
-- `libBIDSsh_apply_bidsignore` — drop rows excluded by a dataset's `.bidsignore`
-- `libBIDSsh_extension_json_rows_to_column_json_path` — fold JSON sidecar rows into a `json_path` column
-- `libBIDSsh_table_column_to_array` — TSV column → Bash array
-- `libBIDSsh_table_iterator` — iterate TSV rows into an associative array, with sorting
-- `libBIDSsh_json_to_associative_array` — parse a JSON file into a Bash associative array
+Every public function supports `-h` / `--help` and validates arguments/types
+explicitly.
 
-### Internal Functions (8)
+- `libBIDSsh_parse_bids_to_table` — core BIDS parser (`--bidsignore`,
+  `--no-bidsignore`, `--default-ignores`, `--no-default-ignores`,
+  `--custom-entities <dir>`, `-h`/`--help`, `--`)
+- `libBIDSsh_parse_filename` — parse one BIDS path into a `declare -A` array
+  (`_libBIDSsh_parse_filename` kept as backwards-compatible alias)
+- `libBIDSsh_table_filter` — POSIX AWK filtering (`-c/--columns`, `-r/--row-filter`,
+  `-e/--equals`, `-v/--invert`, `-d/--drop-na`, stdin/`-`, `-h`/`--help`, `--`)
+- `libBIDSsh_drop_na_columns` / alias `libBIDSsh_table_drop_na_columns` — drop
+  all-`NA` columns (stdin/`-`, `-h`/`--help`, `--`)
+- `libBIDSsh_table_row_count` — print non-empty data row count (stdin/`-`)
+- `libBIDSsh_table_columns` — list header columns or test `--has <col>` (stdin/`-`)
+- `libBIDSsh_extension_json_rows_to_column_json_path` / alias
+  `libBIDSsh_table_link_json` — fold JSON rows into `json_path` (exact stem or
+  `--inherit`, stdin/`-`)
+- `libBIDSsh_apply_bidsignore` / alias `libBIDSsh_table_apply_bidsignore` — drop
+  `.bidsignore`-excluded rows (`--default-ignores`, `--no-default-ignores`,
+  stdin/`-`)
+- `libBIDSsh_table_column_to_array` — extract column into indexed array (stdin `-`
+  or redirected `< <(...)`, strict `true`/`false`)
+- `libBIDSsh_table_iterator` — iterate rows into `declare -A` (`--var <table_var>`,
+  `-r`/`--reverse`, `--no-sort`, 1-based numeric or named sort columns; exit `0`
+  row / `1` EOF / `2` error)
+- `libBIDSsh_table_iterator_reset` — release `_LIBBIDSSH_ITER_*` state for an array
+- `libBIDSsh_json_to_associative_array` — parse one JSON object file into
+  `declare -A` (no temp files; rejects 0-byte & multi-doc JSONL)
+- `libBIDSsh_json_resolve_sidecars` — resolve ordered inheritance sidecar paths
+  into indexed array (no `jq` needed)
+- `libBIDSsh_json_load_inherited` — resolve and merge inherited JSON sidecars
+  root-to-leaf via `jq` into `declare -A`
 
-- `_libBIDSsh_normalize_path` — normalize a path spelling (collapse `//`, drop `.` components and trailing `/`) without a subprocess
-- `_libBIDSsh_relative_path` — path relative to a dataset root, for equivalent spellings of the root
-- `_libBIDSsh_parse_filename` — regex-based entity extraction from a filename (optional 3rd arg: dataset root)
-- `_libBIDSsh_load_custom_entities` — load custom entity definitions from `custom/*.json`
-- `_libBIDSsh_compile_bidsignore_line` — compile one gitignore-style pattern to an anchored ERE
-- `_libBIDSsh_compile_bidsignore` — compile default ignores + root `.bidsignore` into match arrays
-- `_libBIDSsh_path_is_ignored` — test a dataset-relative path against the compiled patterns (last-match-wins)
-- `_libBIDSsh_iterator_clear` — remove the cached `libBIDSsh_table_iterator` state for one row array
+### Internal Functions (15)
+
+- `_libBIDSsh_validate_var_name` — validate identifier syntax and reject reserved local prefixes
+- `_libBIDSsh_check_var_type` — verify `assoc` or `non_assoc` target without mutating caller variable (Bash 4.3 safe)
+- `_libBIDSsh_read_stdin` — slurp stdin into a variable via nameref
+- `_libBIDSsh_normalize_path` — normalize path spelling without subprocesses
+- `_libBIDSsh_relative_path` — compute path relative to a dataset root
+- `_libBIDSsh_parse_filename_core` — zero-subshell core filename parser
+- `_libBIDSsh_parse_filename` — backwards-compatible alias delegating to `libBIDSsh_parse_filename`
+- `_libBIDSsh_load_custom_entities` — load and validate custom entities (`--custom-entities` > `LIBBIDSSH_CUSTOM_DIR` > `<script_dir>/custom`)
+- `_libBIDSsh_compile_bidsignore_line` — compile one gitignore pattern to anchored ERE
+- `_libBIDSsh_compile_bidsignore` — compile default ignores + root `.bidsignore`
+- `_libBIDSsh_path_is_ignored` — test relative path against compiled patterns (last-match-wins)
+- `_libBIDSsh_usage` — print parser/CLI usage text
+- `_libBIDSsh_iterator_clear` — remove cached `_LIBBIDSSH_ITER_*` entries for one array
+- `_libBIDSsh_var_eq_iter` — exact byte-for-byte comparison of a `--var` table variable against cached iterator table under `LC_ALL=C`
+- `_libBIDSsh_json_files_to_assoc_array` — shared `jq -n -j` per-file validated NUL-delimited parser/merger
 
 ## Key Directories
 
 ```
 libBIDS.sh/
-├── libBIDS.sh                    # Main library (all functionality)
-├── test_libBIDS.sh               # Unit test suite (self-contained runner)
+├── libBIDS.sh                    # Main library (~3260 lines)
+├── test_libBIDS.sh               # Unit & regression test suite (self-contained runner)
 ├── README.md                     # User documentation + API reference
+├── AGENTS.md                     # AI assistant guidance (CLAUDE.md symlink)
 ├── schema.json                   # BIDS schema (NOT tracked in git; download it)
-├── generate_entity_patterns.sh   # Utility: generate glob patterns from schema.json
+├── generate_entity_patterns.sh   # Utility: regenerate schema + derivative blocks
 ├── custom/                       # Custom entity definitions
 │   └── custom_entities.json.tpl  # Template for custom entities
 └── bids-examples/                # Test datasets (git submodule, pinned commit)
@@ -154,13 +212,13 @@ libBIDS.sh/
 ### Basic Usage
 
 ```bash
-# Source the library
+# Source the library (safe in non-strict shells)
 source libBIDS.sh
 
 # Parse a BIDS dataset to TSV
 libBIDSsh_parse_bids_to_table path/to/bids/dataset
 
-# Direct execution (dumps dataset as TSV to stdout)
+# Direct CLI execution (enables set -euo pipefail inside CLI block only)
 ./libBIDS.sh path/to/bids/dataset
 ```
 
@@ -170,406 +228,276 @@ libBIDSsh_parse_bids_to_table path/to/bids/dataset
 # Get the bids-examples submodule (once per clone)
 git submodule update --init
 
-# Run the unit test suite (sources libBIDS.sh, self-contained runner).
-# It works from any CWD and stops with an error if bids-examples/ is missing.
+# Run the unit test suite (works from any CWD)
 ./test_libBIDS.sh
 
-# Also run the suite with bash 4.3 (the documented minimum) if available
+# Also test with Bash 4.3 (minimum supported version) if available
 /path/to/bash-4.3 ./test_libBIDS.sh
 
-# Manual smoke test against an example dataset
-./libBIDS.sh bids-examples/ds001
+# Lint with ShellCheck
+shellcheck -S warning libBIDS.sh test_libBIDS.sh generate_entity_patterns.sh
+shellcheck -S info libBIDS.sh test_libBIDS.sh generate_entity_patterns.sh
 
 # Validate BIDS compliance (requires bids-validator)
-cd bids-examples
-./run_tests.sh                # Validate all datasets
-./run_tests.sh ds001 ds002    # Validate specific datasets
+cd bids-examples && ./run_tests.sh
 ```
 
 ### Development Utilities
 
 ```bash
-# Generate the schema-derived parser blocks (requires schema.json + jq).
-# schema.json is not tracked in git. The script reads ./schema.json from the
-# CWD, so run it from the repository root after you download the schema:
-curl -LO https://bids-specification.readthedocs.io/en/latest/schema.json
-./generate_entity_patterns.sh
+# Regenerate schema-derived + BIDS-Derivatives blocks (requires jq).
+# Optional path argument defaults to ./schema.json.
+curl -L -o /var/tmp/schema.json https://bids-specification.readthedocs.io/en/latest/schema.json
+./generate_entity_patterns.sh /var/tmp/schema.json
 ```
 
 ## Code Conventions & Common Patterns
 
-### Bash Requirements
+### Bash Requirements & Sourcing Hygiene
 
-- **Bash >= 4.3**, required for:
-  - associative arrays (`declare -A`)
-  - namerefs (`local -n` / `declare -n`)
-  - `readarray` / `mapfile`
-- **Strict mode**: `set -euo pipefail`
-- **Empty arrays under `set -u`**: before Bash 4.4, `"${arr[@]}"` on an empty
-  array is an "unbound variable" error. Expand an array that can be empty as
-  `${arr[@]+"${arr[@]}"}` (or guard it with a `${#arr[@]}` check).
-- **Version check**: the library validates the Bash version on load and exits otherwise.
-- macOS default Bash (3.2) is too old; install a newer Bash (e.g. via Homebrew).
+- **Bash ≥ 4.3** (associative arrays, namerefs, `readarray`).
+- **Sourcing safety**: NEVER execute `set -euo pipefail` at top level! Enable
+  `set -euo pipefail` only inside the direct-execution CLI block
+  (`if ! (return 0 2>/dev/null); then`). All library functions must handle errors
+  explicitly and work identically under both `set +euo pipefail` and
+  `set -euo pipefail`.
+- **Version check**: `if (return 0 2>/dev/null); then return 1; else exit 1; fi`
+  so old shells are not terminated when sourcing.
+- **Shell options (`shopt`)**: save and restore any changed option (`extglob`,
+  `nullglob`, `failglob`, `nocasematch`). Always disable `failglob` when
+  globbing optional files (Bash gives `failglob` precedence over `nullglob`).
+- **Empty arrays under `set -u`**: before Bash 4.4, `"${arr[@]}"` and
+  `"${!arr[@]}"` fail on empty arrays. Use `${arr[@]+"${arr[@]}"}` or guard with
+  `if ((${#arr[@]} > 0)); then`.
+- **Global state**: prefix all module-level globals with `_LIBBIDSSH_*` and guard
+  mutable state initialization (`_LIBBIDSSH_*_INITIALIZED`) so re-sourcing does
+  not wipe active iterators.
+- **Nameref hygiene**: every function taking a variable name by nameref must
+  prefix all its locals uniquely, call `_libBIDSsh_validate_var_name` and
+  `_libBIDSsh_check_var_type` BEFORE mutating the target, and quote
+  `local -n _ref="$name"`.
 
 ### Naming Conventions
 
-- **Public functions**: `libBIDSsh_*` prefix (snake_case)
-- **Internal functions**: `_libBIDSsh_*` prefix (private)
-- **Local variables**: `local`, lowercase with underscores
-- **Associative arrays**: passed by nameref (`local -n arr="$2"`)
+- **Public functions**: `libBIDSsh_*` (`libBIDSsh_table_*` for table operations)
+- **Internal functions**: `_libBIDSsh_*`
+- **Module globals**: `_LIBBIDSSH_*`
+- **Nameref locals**: unique per-function prefix (`_libbidssh_pf_`, `_libbidssh_c2a_`,
+  `_lbit_`, `_libbidssh_eq_`, `_libbidssh_j2a_`, `_libbidssh_jrs_`,
+  `_libbidssh_jli_`, `_libbidssh_v_`, `_libbidssh_np_`, `_libbidssh_rp_`)
 
-### Error Handling
-
-```bash
-# Version check with clear error
-if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3))); then
-  echo "Error: bash >= 4.3 is required" >&2
-  exit 1
-fi
-
-# Directory validation
-if [[ ! -d "$bidspath" ]]; then
-  echo "Error: Directory '$bidspath' does not exist" >&2
-  return 1
-fi
-```
-
-All data is passed as TSV strings, not files. `NA` represents a missing BIDS entity.
-
-### Option Parsing Pattern
+### Option Parsing Pattern (`libBIDSsh_table_filter`)
 
 ```bash
-while [[ $# -gt 0 ]]; do
+while (($# > 0)); do
   case "$1" in
-    -c | --columns)    columns="$2";        shift 2 ;;
-    -r | --row-filter) row_filters+=("$2"); shift 2 ;;
-    -d | --drop-na)    drop_na_cols="$2";   shift 2 ;;
-    -v | --invert)     invert_filter="1";   shift   ;;
-    *) echo "Unknown option: $1" >&2; return 1 ;;
+    -h | --help) ...; return 0 ;;
+    -c | --columns)
+      (($# < 2)) && { echo "Error: $1 requires an argument" >&2; return 1; }
+      [[ -z "$2" ]] && { echo "Error: $1 requires a non-empty column list" >&2; return 1; }
+      columns+="${columns:+,}$2"; shift 2 ;;
+    -r | --row-filter)
+      (($# < 2)) && { echo "Error: $1 requires an argument" >&2; return 1; }
+      [[ "$2" != *:* || "$2" == *$'\n'* ]] && { echo "Error: ..." >&2; return 1; }
+      row_filters_str+="R"$'\t'"${2%%:*}"$'\t'"${2#*:}"$'\n'; shift 2 ;;
+    -e | --equals)
+      (($# < 2)) && { echo "Error: $1 requires an argument" >&2; return 1; }
+      [[ "$2" != *:* || "$2" == *$'\n'* ]] && { echo "Error: ..." >&2; return 1; }
+      row_filters_str+="E"$'\t'"${2%%:*}"$'\t'"${2#*:}"$'\n'; shift 2 ;;
+    -d | --drop-na) ... ;;
+    -v | --invert) invert_filter="1"; shift ;;
+    --) shift; ... ;;
+    -*) echo "Error: Unknown option: $1" >&2; return 1 ;;
+    *) echo "Error: Unexpected argument: $1" >&2; return 1 ;;
   esac
 done
 ```
 
-### Row-Filter Syntax (important)
+### Row-Filter Syntax
 
-`--row-filter` takes `column:pattern`. The value is split at the **first** `:` only
-(the pattern can contain `:`), and the pattern is matched against the column as an
-unanchored **AWK extended regex** (`~`, substring match). It is NOT an AWK
-expression. Use `^...$` for an exact match (`sub-01` also matches `sub-010`).
-Multiple `-r` filters combine with AND. `--invert` keeps the exact complement:
-it removes the rows that match all filters and keeps all other rows.
+- `-r` / `--row-filter col:regex`: split at first `:`, unanchored AWK extended
+  regex (`~`). Use `^...$` for exact regex matches.
+- `-e` / `--equals col:value`: split at first `:`, fixed-string exact equality
+  (`==`); safe for dynamic shell variables containing regex metacharacters.
+- Multiple `-r` and `-e` filters combine with AND; `-v`/`--invert` keeps the
+  exact complement.
 
-```bash
-# keep rows where task column matches "rest" AND subject is exactly "sub-01"
--r "task:rest" -r "subject:^sub-01$"
-```
+### Discovery (`find` + Glob Pattern Usage)
 
-### Glob Pattern Usage
-
-```bash
-# Enable extended globbing (save the caller's option first, restore after)
-saved_shopts=$(shopt -p extglob) || true
-shopt -s extglob
-
-# Match by schema suffix and extension only (both lists are generated from
-# schema.json by generate_entity_patterns.sh)
-local pattern="*${suffixes}${extensions}"
-
-# Find files: 'find -L' follows symlinked directories (globstar does not) and
-# stops at link loops; dot names are pruned; 'sort -z' keeps the glob order.
-# Each basename is then tested against the extglob pattern.
-while IFS= read -r -d '' found; do
-  [[ ${found##*/} == ${pattern} ]] && files+=("${found}")
-done < <(find -L "${bidspath}" -mindepth 1 -name '.*' -prune -o -print0 | sort -z)
-```
+`libBIDSsh_parse_bids_to_table` compiles `.bidsignore` first so `find` prunes
+`.*` and default opaque dirs (`/sourcedata/`, `/code/`, `/stimuli/`, `/log/`,
+`/doc/`, `/logs/`, `/docs/`) only when defaults are enabled and `.bidsignore`
+contains no user `!` negation. Directory recordings (`*.ds`, `*.mefd`,
+`*.ome.zarr`, `*/meg/*_meg`) are emitted via `-print0 -prune`; remaining entries
+use `! -type d -print0` (keeping broken symlinks while excluding non-recording
+dirs). Output is sorted with `sort -z` / `gsort -z` or a portable Bash/sort
+fallback, and matched against `pattern`, `stem_pattern`, `headshape_pattern`,
+`table_pattern`, and `bti_meg_pattern` with `extglob` on and `nocasematch` off.
 
 ### AWK Integration
 
-Write POSIX awk only (no arrays of arrays, no `length(array)`, no reliance on
-`for (k in arr)` order), so that the code runs on gawk, mawk and BSD awk. Pass
-regex patterns through the environment and read them with `ENVIRON`, because
-`awk -v` processes backslash escapes (`\.` becomes `.`):
-
-```bash
-LIBBIDSSH_ROW_FILTERS="${row_filters_str}" \
-  awk 'BEGIN { FS="\t"; OFS="\t"; filters = ENVIRON["LIBBIDSSH_ROW_FILTERS"] } ...'
-```
+Write POSIX AWK only (no arrays of arrays, no `length(array)`, initialize flags
+in `BEGIN`, guard `END` on failure). Always:
+- Pass arbitrary strings and regexes via `ENVIRON` (never `awk -v`, which
+  processes backslash escapes).
+- Write errors to stderr via `print "..." | "cat 1>&2"; close("cat 1>&2")`
+  (never `> "/dev/stderr"`, which truncates appended logs under `gawk --posix`).
 
 ### JSON Processing
 
-```bash
-# Parse JSON with jq (type-prefixed values)
-jq -r 'to_entries[] |
-  "\(.key)=\(
-    if .value|type == "array" then "array:" + (.value|join(","))
-    elif .value|type == "object" then "object:" + (.value|tostring)
-    else (.value|type) + ":" + (.value|tostring)
-    end
-  )"' "$json_file"
-```
+`_libBIDSsh_json_files_to_assoc_array` uses `jq -n -j` (`reduce inputs`) with
+per-file `input_filename` object counting and a NUL-delimited record stream
+(`"K"`, key, typed value, trailing `"OK"` sentinel) via process substitution —
+no temp files. Every file must contain exactly one JSON object (rejecting 0-byte
+files, multi-document JSONL even when paired with empty files, and non-objects
+before touching the target array); multiple files merge root-to-leaf with `+`.
 
 ### Entry Point Pattern
 
 ```bash
-# Detect sourced vs direct execution
 if ! (return 0 2>/dev/null); then
-  # _libBIDSsh_usage is defined here; it prints the usage text (heredoc) to stdout.
-
-  if [[ $# -eq 0 ]]; then
-    echo 'error: the first argument must be a path to a bids dataset' >&2
+  set -euo pipefail
+  if (($# == 0)); then
+    echo "Error: missing BIDS dataset directory" >&2
     _libBIDSsh_usage >&2
     exit 1
   fi
-  # Look for -h/--help among the options (stop at "--").
-  for _libBIDSsh_arg in "$@"; do
-    case "${_libBIDSsh_arg}" in
-      --) break ;;
-      -h | --help)
-        _libBIDSsh_usage
-        exit 0
-        ;;
-    esac
-  done
-  unset _libBIDSsh_arg
   libBIDSsh_parse_bids_to_table "$@"
 fi
 ```
 
 ## Important Files
 
-### libBIDS.sh
+- `libBIDS.sh`: Complete library (~3260 lines; verify function map with
+  `grep -n '^libBIDSsh_\|^_libBIDSsh_' libBIDS.sh`).
+- `test_libBIDS.sh`: Self-contained unit and regression test suite.
+- `README.md`: User documentation and full API reference.
+- `generate_entity_patterns.sh`: Single-pass `jq` generator reading
+  `[path/to/schema.json]` (default `schema.json`), separating raw schema output
+  from derivative additions and emitting entity arrays, `used_keys`, `used_names`,
+  suffixes, extensions, `ext_regex`, `core_json_files`, `opaque_dirs`, and
+  `datatype` regex.
+- `custom/custom_entities.json.tpl`: Valid JSON template with `key` and `name`
+  (legacy `pattern` field is optional and ignored).
+- `bids-examples/`: Pinned upstream submodule (108 BIDS datasets + `docs/`,
+  `tools/`).
 
-**Purpose**: Main library containing all functionality (about 1500 lines).
-
-**Approximate section map** (verify with `grep -n '^libBIDSsh_\|^_libBIDSsh_' libBIDS.sh`):
-- Version check + strict mode — top of file
-- `libBIDSsh_table_filter` — TSV filtering with AWK
-- `libBIDSsh_drop_na_columns` — drop all-NA columns
-- `_libBIDSsh_normalize_path`, `_libBIDSsh_relative_path` — path helpers
-- `_libBIDSsh_parse_filename` — regex filename parser
-- `libBIDSsh_extension_json_rows_to_column_json_path` — JSON sidecar folding
-- `_libBIDSsh_load_custom_entities` — custom entity loader
-- `_libBIDSsh_compile_bidsignore_line`, `_libBIDSsh_compile_bidsignore`,
-  `_libBIDSsh_path_is_ignored` — `.bidsignore` pattern compile and match
-- `libBIDSsh_apply_bidsignore` — drop `.bidsignore`-excluded rows from a table
-- `libBIDSsh_parse_bids_to_table` — core BIDS parser (entity/suffix/extension globs)
-- `libBIDSsh_table_column_to_array` — column → array
-- `libBIDSsh_table_iterator` — row iteration with sorting
-- `libBIDSsh_json_to_associative_array` — JSON → associative array
-- Main execution block — bottom of file
-
-### README.md
-
-Comprehensive user documentation: installation, quick start, full API reference,
-custom-entity extension guide, troubleshooting.
-
-### generate_entity_patterns.sh
-
-Generates the schema-derived blocks of the parser (entity key and name lists for
-the columns, the suffix and extension glob alternations, the datatype regex)
-from the BIDS `schema.json`. Requires `schema.json` and `jq`. `schema.json` is the authoritative BIDS spec source, but it is **not
-tracked** in git (`.gitignore` lists it). Download it from
-<https://bids-specification.readthedocs.io/en/latest/schema.json> into the
-repository root. The script reads `./schema.json` relative to the CWD, so run it
-from the repository root.
-
-### custom/custom_entities.json.tpl
-
-Template for defining custom BIDS entities. Copy to `custom/custom_entities.json`
-to activate (the parser loads every `custom/*.json`). The `custom/` directory is
-found next to the real `libBIDS.sh` file, also when it is sourced through a symlink,
-and not in the CWD or the dataset.
-Only `key` and `name` have an effect. `pattern` is accepted but is not used for
-matching (files are selected by suffix and extension only).
-
-```json
-{
-  "entities": [
-    {
-      "key": "bp",
-      "name": "bodypart",
-      "pattern": "*(_bp-+([a-zA-Z0-9]))"
-    }
-  ]
-}
-```
-
-### bids-examples/run_tests.sh
-
-`bids-examples/` is a git submodule pinned to one upstream commit (about 110
-datasets). `run_tests.sh` belongs to the upstream bids-examples repository, not to
-this project.
-
-Validates BIDS compliance of example datasets. Features:
-- accepts an optional dataset list (defaults to all dirs except `node_modules`)
-- skips datasets containing a `.SKIP_VALIDATION` marker file
-- uses `default-config.json` unless a dataset provides `.bids-validator-config.json`
-- passes `--ignoreNiftiHeaders` for all datasets except `synthetic/`
-
-## Runtime/Tooling Preferences
+## Runtime & Tooling Preferences
 
 ### Required Runtime
-
-- **Bash >= 4.3** (hard requirement: associative arrays, namerefs)
-- **AWK** (any POSIX awk: gawk, mawk, BSD awk)
-- **Core utils**: standard GNU tools (`grep`, `sed`, `tr`, `paste`, `sort`, ...);
-  the parser uses `find -L ... -print0 | sort -z` for file discovery
+- **Bash ≥ 4.3**
+- **POSIX AWK** (`gawk`, `mawk`, `original-awk`/`nawk`)
+- **Core utilities**: `find` (`-L`, `-mindepth`, `-print0`), `sort` (GNU `-z` /
+  `--version-sort`, BSD `-V` / `gsort`, or automatic fallback), `cat`,
+  `readlink`, `dirname`
 
 ### Optional Dependencies
+- **`jq`**: JSON object loading (`libBIDSsh_json_to_associative_array`,
+  `libBIDSsh_json_load_inherited`), custom entity files, and
+  `generate_entity_patterns.sh`
+- **`bids-validator`**: BIDS compliance checks inside `bids-examples/`
 
-- **jq** — required for:
-  - custom entity loading
-  - JSON sidecar metadata extraction (`libBIDSsh_json_to_associative_array`)
-  - entity pattern generation
-- **bids-validator** — external tool for BIDS compliance validation (testing only)
-
-### No Package Management / Build
-
-Pure Bash library: no npm/pip/cargo, no build step, no compilation. Source it or
-run it directly.
-
-### Tooling Constraints
-
-- Unit tests live in `test_libBIDS.sh` (run with `./test_libBIDS.sh`); BIDS
-  compliance is validated separately via the external bids-validator.
-- `run_test` runs each test in a subshell with `set -e`, and `assert_*` record a
-  failure flag, so any failed assertion or command fails the test. Use
-  `skip_test "<reason>"` to skip a test, use `${bids_examples}/<dataset>` for
-  example datasets, and create fixtures under `${test_tmpdir}` (removed on exit).
-- CI: GitHub Actions (`.github/workflows/tests.yml`) runs on each push to
-  `master` and each pull request (no branch filter, so stacked PRs also run).
-  Jobs: unit tests and a parse of every bids-examples dataset (matrix of bash
-  version x awk implementation), and `shellcheck -S warning`. When a change makes
-  a new bash or awk version pass, add it to the matrix.
-- `bids-examples/` is a git submodule pinned to one upstream commit. To update it,
-  check out a new commit in the submodule and commit the new gitlink; expect test
-  and table changes from the new datasets.
-- `shellcheck` directives are used inline (`# shellcheck disable=...`); code follows
-  the Google Shell Style Guide.
+### Tooling & CI Constraints
+- `test_libBIDS.sh`: each test runs in a subshell with `set -e` and `assert_*`
+  failure tracking; use `skip_test "<reason>"`, `${bids_examples}/<dataset>`,
+  and fixtures under `${test_tmpdir}`. Avoid regex `sub(root, ...)` in AWK test
+  helpers (use `index`/`substr` via `ENVIRON`) and avoid hardcoded numeric
+  column positions.
+- CI (`.github/workflows/tests.yml`):
+  - `test`: matrix of Bash (`system`, `4.3` with verified SHA-256 built in
+    `$RUNNER_TEMP`) × AWK (`gawk`, `mawk`, `original-awk`, `gawk-posix`),
+    asserting `Skipped: 0`, and validating all 108 `bids-examples/` datasets
+    (default, `--no-bidsignore`, and `link_json -> drop_na_columns` TSV
+    consistency)
+  - `test-no-jq`: purges `jq` and runs core unit tests + pipeline
+  - `lint`: `shellcheck -S warning`, `jq` validation of
+    `custom/custom_entities.json.tpl`, and `generate_entity_patterns.sh` smoke
+    check
+- Code follows the Google Shell Style Guide and must pass `shellcheck -S warning`
+  (and aim for 0 notices under `shellcheck -S info`).
 
 ## Common Workflows
 
-### Filtering a BIDS dataset
+### Piped Filtering & Extraction
 
 ```bash
 source libBIDS.sh
 
-# Parse to TSV
-table=$(libBIDSsh_parse_bids_to_table path/to/dataset)
+filtered=$(
+  libBIDSsh_parse_bids_to_table path/to/dataset \
+    | libBIDSsh_table_link_json --inherit \
+    | libBIDSsh_table_drop_na_columns \
+    | libBIDSsh_table_filter -e "suffix:bold" -e "extension:nii.gz"
+)
 
-# Drop empty columns
-table=$(libBIDSsh_drop_na_columns "$table")
-
-# Keep selected columns and filter rows (use FULL column names, colon syntax)
-filtered=$(libBIDSsh_table_filter "$table" \
-  --columns "subject,task,suffix,path" \
-  --row-filter "suffix:bold" \
-  --row-filter "task:rest")
-```
-
-### Extracting a column
-
-```bash
-declare -a subjects
-# args: table, column, array_ref, [unique=true], [exclude_NA=true]
+declare -a subjects=()
 libBIDSsh_table_column_to_array "$filtered" "subject" subjects true true
 ```
 
-### Iterating over rows
+### Iterating Over Rows
 
-`libBIDSsh_table_iterator` populates an associative array (by nameref) one row per
-call and returns 0 while rows remain, 1 when done. Trailing args are sort columns;
-`-r` reverses. Rows are always sorted (`sort --version-sort`); with no sort columns
-they are sorted by all columns, left to right. Use it in a `while` loop:
+Use `--var <table_var>` to avoid per-row argument copying while keeping exact
+byte-for-byte change detection under `LC_ALL=C`. Exit codes: `0` row loaded,
+`1` normal EOF, `2` error (bad column/flag/array/sort failure, or `--var`
+same-name/assoc). Call `libBIDSsh_table_iterator_reset row` after an early
+`break` to release cached `_LIBBIDSSH_ITER_*` state.
 
 ```bash
-declare -A row
-while libBIDSsh_table_iterator "$filtered" row "subject" "run"; do
-  echo "${row[path]}"   # access fields by column name
+declare -A row=()
+while libBIDSsh_table_iterator --var filtered row "subject" "run"; do
+  echo "${row[path]}"
 done
 ```
 
-The first call sorts the table once. The sorted rows and the cursor are kept in the
-module-level `_LIBBIDSSH_ITER_*` associative arrays, keyed by the row array name
-(the row array holds only column keys). A different table or different sort args
-start a new iteration; the state is removed after the last row. After a `break`,
-the same array + table + sort args continue where they stopped; `row=()` or a call
-with an empty table (`libBIDSsh_table_iterator "" row || true`) starts again, and so
-does a new array (`local -A row`). Do not reset with `unset row` alone (the next call
-fails); declare the array again after `unset`. Nested
-loops must use different array names (the state is keyed by the name). Do not
-change the table string inside the loop body (a changed table starts again from
-row 0). After a `break`, the state (a copy of the table and its sorted rows) stays
-in memory until the next call or a reset. Row array names that start with `_lbit_`
-are reserved (all locals of the iterator use this prefix, so names like `line` or
-`i` are safe).
-
-### Processing JSON metadata
+### Inherited JSON Metadata
 
 ```bash
-# Fold JSON sidecar rows into a json_path column
-table=$(libBIDSsh_extension_json_rows_to_column_json_path "$table")
+declare -a sidecars=()
+libBIDSsh_json_resolve_sidecars "${row[path]}" path/to/dataset sidecars
 
-# Parse a JSON file into an associative array (values are type-prefixed)
-declare -A metadata
-libBIDSsh_json_to_associative_array "file.json" metadata
+declare -A metadata=()
+libBIDSsh_json_load_inherited "${row[path]}" path/to/dataset metadata
 ```
-
-### Adding custom entities
-
-1. Copy `custom/custom_entities.json.tpl` to `custom/custom_entities.json`.
-2. Define each entity's `key` (short filename token, required) and `name` (the
-   column header, required). The optional `pattern` field is not used for
-   matching: files are selected by suffix and extension only. A `key` or `name`
-   that is the same as a standard entity, a fixed column or an earlier custom
-   entity is skipped with a warning to stderr.
-3. Source the library and call `libBIDSsh_parse_bids_to_table`; custom entities are
-   appended after the standard ones.
 
 ## Architecture Decisions & Tradeoffs
 
-- **Single file** — simple to source/drop-in and portable; tradeoff: harder to
-  navigate as it grows.
-- **AWK for TSV processing** — fast, built-in, no deps; tradeoff: harder to read/debug.
-- **Bash 4.3+** — needed for associative arrays and namerefs; tradeoff: excludes
-  stock macOS Bash.
-- **Permissive matching** — intentionally does NOT enforce strict BIDS compliance;
-  may match non-BIDS-compliant files. Flexibility over validation.
-- **No JSON inheritance** — exact filename sidecar matching only; tradeoff: not
-  fully BIDS-compliant for datasets relying on the inheritance principle.
+- **Single file** — simple to source/drop-in; tradeoff: larger single script.
+- **POSIX AWK for TSV ops** — fast, portable, zero deps; tradeoff: denser awk code.
+- **Bash 4.3+** — associative arrays and namerefs; excludes macOS stock Bash 3.2.
+- **Permissive matching** — flexibility over strict validation (does not replace
+  `bids-validator`).
+- **Schema + separated derivatives** — raw BIDS schema stays clean in
+  `generate_entity_patterns.sh`, with common BIDS-Derivatives entities/suffixes/
+  extensions maintained in a dedicated section.
 
 ## Risks & Limitations
 
-1. **Silent `jq` failures** — custom-entity / JSON features fail (with an error to
-   stderr) if `jq` is missing. `libBIDSsh_json_to_associative_array` also returns 1
-   (and leaves its array empty) if `jq` is missing, the file is not valid JSON,
-   the top level is not an object, or the target is not a `declare -A` array. Its `array:a,b` value format is lossy: items
-   are joined with `,` without escapes, and `null` items are empty.
-2. **Permissive pattern matching** — may match files that are not valid BIDS.
-3. **JSON sidecars** — `..._json_rows_to_column_json_path` matches only a JSON file
-   with the exact same name (different extension); no inheritance hierarchy resolution.
-4. **Malformed custom entities** — a `custom/*.json` file that is not valid JSON or
-   has no `entities` array makes the parser write the file name to stderr and
-   return 1.
-5. **`.bidsignore`** — only the **root-level** `.bidsignore` is read (no inheritance /
-   nested files, matching `bids-validator`). Negation (`!`) does not specially block
-   re-including a file under an already-excluded parent directory — each file's full
-   relative path is tested independently. Escaped trailing whitespace (`\ `) is the
-   one gitignore corner not fully honored. A directory-only pattern (trailing `/`)
-   also matches a directory-valued row (`.ds`, `.mefd`, `.ome.zarr`). Because the parser only globs valid-BIDS
-   suffix+extension files, `.bidsignore` patterns targeting non-BIDS files are no-ops.
-   Built-in default ignores follow `bids-validator` (`/sourcedata/`, `/code/`,
-   `/stimuli/`, `/log/`, `/doc/`, `.**`, `!/.bidsignore`), root-anchored, except
-   that `/derivatives/` is not ignored. `docs/` and `logs/` (schema opaque dirs)
-   are not ignored by default.
+1. **Missing `jq` and lossy array encoding** — JSON object parsing and custom
+   entity loading write an error to stderr and return `1` when `jq` is missing.
+   The `array:a,b` format joins items with `,` without escaping (`null` items
+   become empty); use `jq` directly if lossless array decoding is needed.
+2. **Permissive pattern matching** — may match non-BIDS-compliant files.
+3. **Inherited JSON merging** — `libBIDSsh_json_load_inherited` merges top-level
+   keys root-to-leaf with `jq` `+` (matching the BIDS Inheritance Principle for
+   top-level keys; nested objects replace rather than deep-merge).
+4. **Malformed custom entities** — invalid JSON or non-array `.entities` returns
+   `1`; invalid/colliding keys (`^[a-zA-Z0-9]+$`) or names (`^[a-zA-Z0-9_]+$`)
+   are skipped with a warning to stderr.
+5. **`.bidsignore`** — only the root-level `.bidsignore` is read (no nested
+   `.bidsignore` inheritance). Built-in defaults ignore `/sourcedata/`, `/code/`,
+   `/stimuli/`, `/log/`, `/doc/`, `/logs/`, `/docs/`, `.**`, and `!/.bidsignore`
+   (root-anchored; `/derivatives/` is not ignored). Negation (`!`) tests each
+   relative path independently (last match wins), including dot-paths when a user
+   `!` rule disables `find`'s `.*` prune. Escaped trailing whitespace (`\ `,
+   counting even/odd backslashes), POSIX bracket classes, and directory-only
+   trailing `/` (including `.ds`/`.mefd`/`.ome.zarr`/`*_meg` dirs) are supported.
+6. **Control characters in paths** — literal tabs or newlines in filenames break
+   TSV column/row structure.
 
 ## Start Here (for AI assistants)
 
 1. **Understand BIDS** — see the [BIDS specification](https://bids-specification.readthedocs.io/).
-2. **Read README.md** — usage overview and full API reference.
-3. **Read libBIDS.sh** — inline docstrings document every function and its args.
-4. **Mind the column-naming convention** — entity names (e.g. `subject`), not entity keys (e.g. `sub`).
-5. **Test manually** — run against `bids-examples/` datasets to verify changes.
-6. **Check custom entities** — review `custom/custom_entities.json.tpl`.
-</content>
-</invoke>
+2. **Read README.md** — usage overview, stdin/pipeline style, and full API reference.
+3. **Read libBIDS.sh** — inline docstrings and `--help` text document every function.
+4. **Mind column names** — use entity names (`subject`), not entity keys (`sub`).
+5. **Run checks** — `./test_libBIDS.sh` and `shellcheck -S warning` (and `-S info`).
