@@ -307,11 +307,18 @@ test_load_custom_entities() {
   assert_contains "Warning: skipping custom entity name 'acquisition'" "$err" \
     "custom name equal to a standard column must warn" || return 1
 
-  # A ';' in a name is kept, and 'pattern' is optional.
-  printf '%s' '{"entities":[{"key":"bp","name":"body;part"}]}' >"$cfg"
+  # A valid underscore name is kept, and 'pattern' is optional.
+  printf '%s' '{"entities":[{"key":"bp","name":"body_part"}]}' >"$cfg"
   out=$(_custom_header "$lib" "${root}/ds")
-  assert_equals $'acquisition\nbody;part' "$out" \
-    "';' in a custom name must be kept" || return 1
+  assert_equals $'acquisition\nbody_part' "$out" \
+    "underscore in a custom name must be kept and pattern is optional" || return 1
+
+  # Invalid names (e.g. ';') are skipped with a warning.
+  printf '%s' '{"entities":[{"key":"bp","name":"body;part"}]}' >"$cfg"
+  err=$("${BASH}" -c 'source "$1" && libBIDSsh_parse_bids_to_table "$2"' \
+    _ "$lib" "${root}/ds" 2>&1 >/dev/null)
+  assert_contains "Warning: skipping invalid custom entity name 'body;part'" "$err" \
+    "invalid ';' in custom name must warn and be skipped" || return 1
 
   # Malformed JSON is an error that names the file.
   printf '%s' '{"entities":[{"key":"bp","name":"bodypart"},]}' >"$cfg"
@@ -380,13 +387,16 @@ test_parse_bids_to_table_without_jq() {
   table=$(
     set -e
     exec 2>"$err_file"
-    PATH="$nojq_bin"
-    hash -r
-    if command -v jq >/dev/null 2>&1; then
-      echo "jq is still in PATH" >&2
-      exit 2
-    fi
-    libBIDSsh_parse_bids_to_table "${bids_examples}/ds001"
+    # shellcheck disable=SC2016
+    PATH="$nojq_bin" "${BASH}" -c '
+      hash -r
+      if command -v jq >/dev/null 2>&1; then
+        echo "jq is still in PATH" >&2
+        exit 2
+      fi
+      source "$1"
+      libBIDSsh_parse_bids_to_table "$2"
+    ' _ "${test_dir}/libBIDS.sh" "${bids_examples}/ds001"
   )
   rc=$?
   set -e
@@ -543,11 +553,18 @@ test_parse_bids_to_table_core_files() {
 
   local rows
   rows=$(libBIDSsh_parse_bids_to_table "$root" |
-    awk -F '\t' -v root="${root}/" 'NR > 1 {
-      sub(root, "", $NF); print $1, $2, $3, $10, $(NF - 2), $(NF - 1), $NF
-    }' | LC_ALL=C sort)
+    LIBBIDSSH_TEST_ROOT="${root}/" awk -F '\t' '
+      BEGIN { root = ENVIRON["LIBBIDSSH_TEST_ROOT"] }
+      NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
+      {
+        p = $NF
+        if (index(p, root) == 1) p = substr(p, length(root) + 1)
+        print $col["derivatives"], $col["datatype"], $col["subject"],
+          $col["acquisition"], $col["suffix"], $col["extension"], p
+      }' | LC_ALL=C sort)
   assert_equals "NA NA NA NA T1w json T1w.json
 NA NA NA NA dataset_description json dataset_description.json
+NA NA NA NA genetic_info json genetic_info.json
 NA NA NA NA participants json participants.json
 NA NA NA NA participants tsv participants.tsv
 NA NA NA NA samples json samples.json
@@ -565,9 +582,13 @@ test_parse_bids_to_table_discovery_bids_examples() {
   # The same file discovery on real bids-examples datasets.
   local paths
   paths=$(libBIDSsh_parse_bids_to_table "${bids_examples}/ds000246" |
-    awk -F '\t' -v root="${bids_examples}/ds000246/" 'NR > 1 && $NF ~ /\.ds(\/|$)/ {
-      sub(root, "", $NF); print $NF
-    }' | LC_ALL=C sort)
+    LIBBIDSSH_TEST_ROOT="${bids_examples}/ds000246/" awk -F '\t' '
+      BEGIN { root = ENVIRON["LIBBIDSSH_TEST_ROOT"] }
+      NR > 1 && $NF ~ /\.ds(\/|$)/ {
+        p = $NF
+        if (index(p, root) == 1) p = substr(p, length(root) + 1)
+        print p
+      }' | LC_ALL=C sort)
   assert_equals "sub-0001/meg/sub-0001_task-AEF_run-01_meg.ds
 sub-0001/meg/sub-0001_task-AEF_run-02_meg.ds
 sub-emptyroom/meg/sub-emptyroom_task-noise_run-01_meg.ds" "$paths" \
@@ -577,18 +598,25 @@ sub-emptyroom/meg/sub-emptyroom_task-noise_run-01_meg.ds" "$paths" \
   rows=$({
     libBIDSsh_parse_bids_to_table "${bids_examples}/ds001"
     libBIDSsh_parse_bids_to_table "${bids_examples}/ds000248"
-  } | awk -F '\t' -v ex="${bids_examples}/" '
+  } | LIBBIDSSH_TEST_ROOT="${bids_examples}/" awk -F '\t' '
+      BEGIN { ex = ENVIRON["LIBBIDSSH_TEST_ROOT"] }
       $NF ~ /\/(ds001\/participants\.tsv|ds000248\/T1w\.json)$/ {
-        sub(ex, "", $NF); print $2, $(NF - 2), $(NF - 1), $NF
+        p = $NF
+        if (index(p, ex) == 1) p = substr(p, length(ex) + 1)
+        print $2, $(NF - 2), $(NF - 1), p
       }')
   assert_equals "NA participants tsv ds001/participants.tsv
 NA T1w json ds000248/T1w.json" "$rows" \
     "ds001 participants.tsv and ds000248 root T1w.json are rows"
 
   rows=$(libBIDSsh_parse_bids_to_table "${bids_examples}/pheno004" |
-    awk -F '\t' -v root="${bids_examples}/pheno004/" '$2 == "phenotype" {
-      sub(root, "", $NF); print $(NF - 2), $(NF - 1), $NF
-    }' | LC_ALL=C sort)
+    LIBBIDSSH_TEST_ROOT="${bids_examples}/pheno004/" awk -F '\t' '
+      BEGIN { root = ENVIRON["LIBBIDSSH_TEST_ROOT"] }
+      $2 == "phenotype" {
+        p = $NF
+        if (index(p, root) == 1) p = substr(p, length(root) + 1)
+        print $(NF - 2), $(NF - 1), p
+      }' | LC_ALL=C sort)
   assert_equals "ace json phenotype/ace.json
 ace tsv phenotype/ace.tsv
 demographics json phenotype/demographics.json
@@ -636,9 +664,13 @@ test_parse_bids_to_table_relative_columns_bids_examples() {
 
   local via_link direct counts
   via_link=$(libBIDSsh_parse_bids_to_table "${link}" |
-    awk -F '\t' -v OFS='\t' -v root="${link}/" '{ sub(root, "", $NF); print }')
+    LIBBIDSSH_TEST_ROOT="${link}/" awk -F '\t' -v OFS='\t' '
+      BEGIN { root = ENVIRON["LIBBIDSSH_TEST_ROOT"] }
+      { if (index($NF, root) == 1) $NF = substr($NF, length(root) + 1); print }')
   direct=$(libBIDSsh_parse_bids_to_table "${bids_examples}/ieeg_epilepsy" |
-    awk -F '\t' -v OFS='\t' -v root="${bids_examples}/ieeg_epilepsy/" '{ sub(root, "", $NF); print }')
+    LIBBIDSSH_TEST_ROOT="${bids_examples}/ieeg_epilepsy/" awk -F '\t' -v OFS='\t' '
+      BEGIN { root = ENVIRON["LIBBIDSSH_TEST_ROOT"] }
+      { if (index($NF, root) == 1) $NF = substr($NF, length(root) + 1); print }')
   counts=$(awk -F '\t' 'NR > 1 { n[$1]++ } END { for (k in n) print k, n[k] }' \
     <<<"${via_link}" | LC_ALL=C sort)
   assert_equals "NA 30
@@ -1081,12 +1113,15 @@ sub-02	NA	/c"
   # The function must not change the caller's variables, and must fill
   # caller arrays that have the same names as the old internal variables.
   out=$(
-    exec 2>&1
-    item=keep
-    line=keep
-    declare -a values
-    libBIDSsh_table_column_to_array "$table" "subject" values
-    echo "item=${item} line=${line}"
+    # shellcheck disable=SC2016
+    "${BASH}" -c '
+      source "$1"
+      item=keep
+      line=keep
+      declare -a values
+      libBIDSsh_table_column_to_array "$2" "subject" values
+      echo "item=${item} line=${line}"
+    ' _ "${test_dir}/libBIDS.sh" "$table" 2>&1
   )
   assert_equals "item=keep line=keep" "$out" "caller item/line must not change" || return 1
   local name
@@ -1345,11 +1380,11 @@ test_table_iterator_array_names() {
     assert_equals "1y 2x " "$out" "row array named '${nm}'" || return 1
     unset "${nm}"
   done
-  # Names with the reserved prefix give an error
+  # Names with the reserved prefix give an error (exit 2)
   declare -A _lbit_row=()
   local rc=0
   libBIDSsh_table_iterator "$table" _lbit_row 2>/dev/null || rc=$?
-  assert_equals "1" "$rc" "reserved prefix '_lbit_' is refused" || return 1
+  assert_equals "2" "$rc" "reserved prefix '_lbit_' is refused with exit 2" || return 1
   return 0
 }
 
@@ -1487,13 +1522,13 @@ test_json_to_associative_array_errors() {
   assert_equals "1" "$rc" "indexed array target should return 1" || return 1
 
   rc=0
-  (
-    # Hide jq: an empty PATH in this subshell only.
-    # shellcheck disable=SC2123
-    PATH="${dir}/no_such_dir"
+  # shellcheck disable=SC2016
+  PATH="${dir}/no_such_dir" "${BASH}" -c '
     hash -r
-    libBIDSsh_json_to_associative_array "${dir}/first.json" json_data
-  ) 2>/dev/null || rc=$?
+    source "$1"
+    declare -A json_data=()
+    libBIDSsh_json_to_associative_array "$2" json_data
+  ' _ "${test_dir}/libBIDS.sh" "${dir}/first.json" 2>/dev/null || rc=$?
   assert_equals "1" "$rc" "missing jq should return 1" || return 1
   return 0
 }
@@ -1604,7 +1639,8 @@ test_bidsignore_defaults_match_validator() {
   _chk "derivatives/p/sourcedata/sub-01/anat/sub-01_T1w.nii.gz" 1 \
     "derivatives/p/sourcedata/ kept"
   _chk "sub-01/code/sub-01_T1w.nii.gz" 1 "code/ below the root kept"
-  _chk "docs/sub-01_T1w.nii.gz" 1 "docs/ not a validator default"
+  _chk "docs/sub-01_T1w.nii.gz" 0 "default ignore: /docs/"
+  _chk "logs/sub-01_T1w.json" 0 "default ignore: /logs/"
 
   rm -rf "$root"
   return $rc
@@ -1738,7 +1774,7 @@ test_main_entrypoint() {
   err=$(<"${test_tmpdir}/main.err")
   assert_equals "1" "$rc" "no argument exits 1" || return 1
   assert_equals "" "$out" "no argument writes nothing to stdout" || return 1
-  assert_contains "error: the first argument must be a path" "$err" "no argument error on stderr" || return 1
+  assert_contains "Error: missing BIDS dataset directory" "$err" "no argument error on stderr" || return 1
 
   # --help and -h: usage on stdout, nothing on stderr, exit 0.
   local flag
@@ -1748,15 +1784,39 @@ test_main_entrypoint() {
     err=$(<"${test_tmpdir}/main.err")
     assert_equals "0" "$rc" "$flag exits 0" || return 1
     assert_contains "Usage: libBIDS.sh" "$out" "$flag usage on stdout" || return 1
-    assert_contains "--no-bidsignore" "$out" "$flag lists parser options" || return 1
+    assert_contains "--no-bidsignore" "$out" "$flag lists --no-bidsignore" || return 1
+    assert_contains "--bidsignore" "$out" "$flag lists --bidsignore" || return 1
+    assert_contains "--default-ignores" "$out" "$flag lists --default-ignores" || return 1
+    assert_contains "--custom-entities" "$out" "$flag lists --custom-entities" || return 1
     assert_equals "" "$err" "$flag writes nothing to stderr" || return 1
   done
 
-  # --help after another option also prints the usage.
+  # --help after a valid option prints usage and exits 0.
   rc=0
   out=$("$BASH" "$script" --no-bidsignore --help 2>/dev/null) || rc=$?
   assert_equals "0" "$rc" "--no-bidsignore --help exits 0" || return 1
   assert_contains "Usage: libBIDS.sh" "$out" "--no-bidsignore --help usage on stdout" || return 1
+
+  # --help after an unknown option must fail (exit 1) rather than exit 0.
+  rc=0
+  out=$("$BASH" "$script" --bogus --help 2>"${test_tmpdir}/main.err") || rc=$?
+  err=$(<"${test_tmpdir}/main.err")
+  assert_equals "1" "$rc" "--bogus --help must exit 1" || return 1
+  assert_equals "" "$out" "--bogus --help prints nothing to stdout" || return 1
+  assert_contains "Unknown option: --bogus" "$err" "--bogus --help reports unknown option" || return 1
+
+  # -- stops option parsing so '--help' is treated as a directory path.
+  rc=0
+  out=$("$BASH" "$script" -- --help 2>"${test_tmpdir}/main.err") || rc=$?
+  err=$(<"${test_tmpdir}/main.err")
+  assert_equals "1" "$rc" "-- --help treats --help as missing directory" || return 1
+  assert_contains "Directory '--help' does not exist" "$err" "-- --help directory error" || return 1
+
+  # Direct execution on a real dataset matches libBIDSsh_parse_bids_to_table.
+  local cli_out fn_out
+  cli_out=$("$BASH" "$script" "${bids_examples}/ds001")
+  fn_out=$(libBIDSsh_parse_bids_to_table "${bids_examples}/ds001")
+  assert_equals "$fn_out" "$cli_out" "direct CLI execution matches library function" || return 1
 }
 
 test_apply_bidsignore_root_spelling() {
@@ -1799,6 +1859,1016 @@ test_apply_bidsignore_root_spelling() {
   err=$(cat "${other}.err")
   assert_equals "7" "$(_row_count "${out}")" "rows not below the root are kept" || return 1
   assert_contains "Warning" "${err}" "a warning is written for rows not below the root" || return 1
+}
+
+# shellcheck disable=SC2016
+test_sourcing_safety_and_shopt_hygiene() {
+  local ds="${test_tmpdir}/hygiene_ds"
+  mkdir -p "${ds}/sub-01/anat"
+  : >"${ds}/sub-01/anat/sub-01_T1w.nii.gz"
+  : >"${ds}/sub-01/anat/sub-01_t1w.nii.gz"
+  printf '%s\n' '{"RepetitionTime": 2}' >"${ds}/sub-01/anat/sub-01_T1w.json"
+
+  # Sourcing in a non-strict shell must not enable -e, -u, or pipefail, and must
+  # preserve caller shopt settings and unprefixed CUSTOM_ENTITIES* variables.
+  local out
+  out=$("${BASH}" -c '
+    set +euo pipefail
+    opts_before="$-:$(set -o | awk "\$1==\"pipefail\"{print \$2}")"
+    shopt -s nullglob failglob nocasematch
+    shopt -u extglob
+    shopts_before=$(shopt -p nullglob failglob nocasematch extglob || true)
+    CUSTOM_ENTITIES="keep1"
+    CUSTOM_ENTITY_KEYS="keep2"
+    CUSTOM_ENTITY_NAMES="keep3"
+
+    source "$1"
+
+    opts_after="$-:$(set -o | awk "\$1==\"pipefail\"{print \$2}")"
+    shopts_after_src=$(shopt -p nullglob failglob nocasematch extglob || true)
+
+    tbl=$(libBIDSsh_parse_bids_to_table "$2")
+    declare -A finfo=()
+    libBIDSsh_parse_filename "${2}/sub-01/anat/sub-01_T1w.nii.gz" finfo "$2"
+    declare -a col_vals=()
+    libBIDSsh_table_column_to_array $'\''subject\nna\nNA\nsub-01'\'' "subject" col_vals
+    applied=$(libBIDSsh_apply_bidsignore "$tbl" "$2")
+    declare -a sidecars=()
+    libBIDSsh_json_resolve_sidecars "${2}/sub-01/anat/sub-01_T1w.nii.gz" "$2" sidecars
+
+    shopts_after_ops=$(shopt -p nullglob failglob nocasematch extglob || true)
+    [[ "$opts_before" == "$opts_after" ]] && echo "OPTS_OK" || echo "OPTS_DIFF:$opts_before:$opts_after"
+    [[ "$shopts_before" == "$shopts_after_src" ]] && echo "SHOPT_SRC_OK" || echo "SHOPT_SRC_DIFF"
+    [[ "$shopts_before" == "$shopts_after_ops" ]] && echo "SHOPT_OPS_OK" || echo "SHOPT_OPS_DIFF"
+    echo "CUSTOM=${CUSTOM_ENTITIES},${CUSTOM_ENTITY_KEYS},${CUSTOM_ENTITY_NAMES}"
+    echo "COL_VALS=${col_vals[*]}"
+    echo "ROWS=$(libBIDSsh_table_row_count "$tbl")"
+    echo "APPLIED=$(libBIDSsh_table_row_count "$applied")"
+    echo "SIDECARS=${#sidecars[@]}"
+  ' _ "${test_dir}/libBIDS.sh" "$ds")
+  assert_contains "OPTS_OK" "$out" "sourcing must not mutate set -euo pipefail" || return 1
+  assert_contains "SHOPT_SRC_OK" "$out" "sourcing must not mutate shopt options" || return 1
+  assert_contains "SHOPT_OPS_OK" "$out" "API calls must restore nullglob/failglob/nocasematch/extglob" || return 1
+  assert_contains "CUSTOM=keep1,keep2,keep3" "$out" "unprefixed CUSTOM_ENTITIES* caller vars untouched" || return 1
+  assert_contains "COL_VALS=na sub-01" "$out" "nocasematch must not drop lowercase 'na'" || return 1
+  assert_contains "ROWS=2" "$out" "nocasematch must not match lowercase t1w (only T1w.nii.gz and T1w.json)" || return 1
+  assert_contains "APPLIED=2" "$out" "apply_bidsignore works under caller failglob/nocasematch" || return 1
+  assert_contains "SIDECARS=1" "$out" "json_resolve_sidecars works under caller failglob/nocasematch" || return 1
+
+  # Re-sourcing libBIDS.sh must preserve an active table_iterator cursor.
+  out=$("${BASH}" -c '
+    source "$1"
+    tbl=$'\''a\n1\n2\n3'\''
+    declare -A row=()
+    libBIDSsh_table_iterator "$tbl" row
+    first="${row[a]}"
+    source "$1"
+    libBIDSsh_table_iterator "$tbl" row
+    second="${row[a]}"
+    echo "${first},${second}"
+  ' _ "${test_dir}/libBIDS.sh")
+  assert_equals "1,2" "$out" "re-sourcing preserves active iterator state" || return 1
+
+  # Bash < 4.3 guard must return 1 (not exit) when sourced, and exit 1 when executed.
+  local fake_lib="${test_tmpdir}/old_bash_guard.sh"
+  sed '3s/< 4/< 99/' "${test_dir}/libBIDS.sh" >"$fake_lib"
+  out=$("${BASH}" -c '
+    rc=0
+    source "$1" 2>/dev/null || rc=$?
+    echo "ALIVE:${rc}"
+  ' _ "$fake_lib")
+  assert_equals "ALIVE:1" "$out" "version check returns 1 without killing sourcing shell" || return 1
+  local rc=0
+  "${BASH}" "$fake_lib" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "version check exits 1 when executed directly" || return 1
+  return 0
+}
+
+# shellcheck disable=SC2016
+test_caller_ifs_safety() {
+  local ds="${test_tmpdir}/ifs_ds"
+  mkdir -p "${ds}/sub-01/anat"
+  : >"${ds}/sub-01/anat/sub-01_task-rest_T1w.nii.gz"
+
+  local ifs_mode out
+  for ifs_mode in nl tab empty; do
+    out=$("${BASH}" -c '
+      source "$1"
+      case "$3" in
+        nl) IFS=$'\''\n'\'' ;;
+        tab) IFS=$'\''\t'\'' ;;
+        empty) IFS="" ;;
+      esac
+      tbl=$(libBIDSsh_parse_bids_to_table "$2")
+      hnf=$(head -n 1 <<<"$tbl" | awk -F"\t" "{print NF}")
+      rnf=$(sed -n 2p <<<"$tbl" | awk -F"\t" "{print NF}")
+      declare -A fi=()
+      libBIDSsh_parse_filename "${2}/sub-01/anat/sub-01_task-rest_T1w.nii.gz" fi "$2"
+      printf "%s:%s:%s:%s\n" "$hnf" "$rnf" "${fi[sub]}" "${fi[_key_order]}"
+    ' _ "${test_dir}/libBIDS.sh" "$ds" "$ifs_mode")
+    assert_equals "43:43:sub-01:sub task suffix extension datatype derivatives path" "$out" \
+      "caller IFS=${ifs_mode} must not break column count or _key_order" || return 1
+  done
+  return 0
+}
+
+# shellcheck disable=SC2016
+test_nameref_security_and_collisions() {
+  local dir="${test_tmpdir}/nameref"
+  mkdir -p "${dir}/sub-01/anat"
+  : >"${dir}/sub-01/anat/sub-01_T1w.nii.gz"
+  printf '%s\n' '{"RepetitionTime": 2, "TaskName": "rest"}' >"${dir}/sub-01/anat/sub-01_T1w.json"
+  local jfile="${dir}/sub-01/anat/sub-01_T1w.json"
+  local dfile="${dir}/sub-01/anat/sub-01_T1w.nii.gz"
+  local marker="${dir}/pwned_marker"
+  local inj="x[\$(touch '${marker}')]"
+  local tbl=$'subject\tsuffix\nsub-01\tT1w'
+  local rc
+
+  # Command injection in variable names must never execute.
+  rc=0; libBIDSsh_table_iterator "$tbl" "$inj" 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "iterator rejects injection name with exit 2" || return 1
+  rc=0; libBIDSsh_table_iterator_reset "$inj" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "iterator_reset rejects injection name" || return 1
+  rc=0; libBIDSsh_table_column_to_array "$tbl" "subject" "$inj" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "column_to_array rejects injection name" || return 1
+  rc=0; libBIDSsh_parse_filename "$dfile" "$inj" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "parse_filename rejects injection name" || return 1
+  rc=0; libBIDSsh_json_resolve_sidecars "$dfile" "$dir" "$inj" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "json_resolve_sidecars rejects injection name" || return 1
+  if command -v jq >/dev/null 2>&1; then
+    rc=0; libBIDSsh_json_to_associative_array "$jfile" "$inj" 2>/dev/null || rc=$?
+    assert_equals "1" "$rc" "json_to_associative_array rejects injection name" || return 1
+    rc=0; libBIDSsh_json_load_inherited "$dfile" "$dir" "$inj" 2>/dev/null || rc=$?
+    assert_equals "1" "$rc" "json_load_inherited rejects injection name" || return 1
+  fi
+  if [[ -e "$marker" ]]; then
+    echo "    Assertion failed: command injection executed!"
+    return 1
+  fi
+
+  # Invalid identifiers must return error even with set +e.
+  local bad
+  for bad in "foo-bar" "a b" "123" ""; do
+    rc=0; (set +e; libBIDSsh_table_iterator "$tbl" "$bad" 2>/dev/null) || rc=$?
+    assert_equals "2" "$rc" "iterator rejects invalid id '${bad}' with exit 2" || return 1
+    rc=0; (set +e; libBIDSsh_table_column_to_array "$tbl" "subject" "$bad" 2>/dev/null) || rc=$?
+    assert_equals "1" "$rc" "column_to_array rejects invalid id '${bad}'" || return 1
+  done
+
+  # Type mismatches must fail WITHOUT mutating caller variables.
+  local my_scalar="untouched"
+  local -a my_idx=(keep1 keep2)
+  local -A my_assoc=([k]="v")
+  rc=0; libBIDSsh_table_iterator "$tbl" my_scalar 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "iterator rejects scalar with exit 2" || return 1
+  assert_equals "untouched" "$my_scalar" "iterator must not mutate scalar" || return 1
+  rc=0; libBIDSsh_table_iterator "$tbl" my_idx 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "iterator rejects indexed array with exit 2" || return 1
+  assert_equals "keep1 keep2" "${my_idx[*]}" "iterator must not mutate indexed array" || return 1
+  rc=0; libBIDSsh_parse_filename "$dfile" my_scalar 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "parse_filename rejects scalar" || return 1
+  assert_equals "untouched" "$my_scalar" "parse_filename must not mutate scalar" || return 1
+  rc=0; libBIDSsh_table_column_to_array "$tbl" "subject" my_assoc 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "column_to_array rejects declare -A" || return 1
+  assert_equals "v" "${my_assoc[k]}" "column_to_array must not mutate assoc array" || return 1
+  rc=0; libBIDSsh_json_resolve_sidecars "$dfile" "$dir" my_assoc 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "json_resolve_sidecars rejects declare -A" || return 1
+  assert_equals "v" "${my_assoc[k]}" "json_resolve_sidecars must not mutate assoc array" || return 1
+
+  if command -v jq >/dev/null 2>&1; then
+    rc=0; libBIDSsh_json_to_associative_array "$jfile" my_scalar 2>/dev/null || rc=$?
+    assert_equals "1" "$rc" "json_to_associative_array rejects scalar" || return 1
+    assert_equals "untouched" "$my_scalar" "json_to_associative_array must not mutate scalar" || return 1
+    rc=0; libBIDSsh_json_to_associative_array "$jfile" my_idx 2>/dev/null || rc=$?
+    assert_equals "1" "$rc" "json_to_associative_array rejects indexed array" || return 1
+    assert_equals "keep1 keep2" "${my_idx[*]}" "json_to_associative_array must not mutate indexed array" || return 1
+    rc=0; libBIDSsh_json_load_inherited "$dfile" "$dir" my_scalar 2>/dev/null || rc=$?
+    assert_equals "1" "$rc" "json_load_inherited rejects scalar" || return 1
+    assert_equals "untouched" "$my_scalar" "json_load_inherited must not mutate scalar" || return 1
+
+    # Nameref collision names in json_to_associative_array.
+    local nm out
+    for nm in key value json_file array_name arr_ref tmp_file __libBIDSsh_json_kv; do
+      out=$("${BASH}" -c '
+        source "$1"
+        eval "declare -A ${3}=()"
+        libBIDSsh_json_to_associative_array "$2" "$3"
+        eval "echo \${#${3}[@]}:\${${3}[TaskName]}"
+      ' _ "${test_dir}/libBIDS.sh" "$jfile" "$nm")
+      assert_equals "2:string:rest" "$out" "json_to_associative_array works with array named '${nm}'" || return 1
+    done
+    declare -A _libbidssh_j2a_bad=()
+    rc=0; libBIDSsh_json_to_associative_array "$jfile" _libbidssh_j2a_bad 2>/dev/null || rc=$?
+    assert_equals "1" "$rc" "json_to_associative_array rejects reserved _libbidssh_j2a_ prefix" || return 1
+  fi
+
+  # Nameref collision names in libBIDSsh_parse_filename (including 'i' which used to loop forever).
+  local nm out
+  for nm in i arr path root filename key_order clean_path rel_path dir parts part key value; do
+    out=$("${BASH}" -c '
+      source "$1"
+      eval "declare -A ${3}=()"
+      libBIDSsh_parse_filename "$2" "$3"
+      eval "echo \${${3}[sub]}:\${${3}[suffix]}"
+    ' _ "${test_dir}/libBIDS.sh" "$dfile" "$nm")
+    assert_equals "sub-01:T1w" "$out" "parse_filename works with array named '${nm}'" || return 1
+  done
+  declare -A _libbidssh_pf_bad=()
+  rc=0; libBIDSsh_parse_filename "$dfile" _libbidssh_pf_bad 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "parse_filename rejects reserved _libbidssh_pf_ prefix" || return 1
+
+  # Nameref collision names in path helpers.
+  for nm in p _np_out; do
+    out=$("${BASH}" -c '
+      source "$1"
+      _libBIDSsh_normalize_path "./a//b/" "$2"
+      eval "echo \"\${$2}\""
+    ' _ "${test_dir}/libBIDS.sh" "$nm")
+    assert_equals "a/b" "$out" "_libBIDSsh_normalize_path works with var named '${nm}'" || return 1
+  done
+  for nm in norm_path norm_root _rp_out; do
+    out=$("${BASH}" -c '
+      source "$1"
+      _libBIDSsh_relative_path "ds/sub-01/x.nii" "ds" "$2"
+      eval "echo \"\${$2}\""
+    ' _ "${test_dir}/libBIDS.sh" "$nm")
+    assert_equals "sub-01/x.nii" "$out" "_libBIDSsh_relative_path works with var named '${nm}'" || return 1
+  done
+  return 0
+}
+
+test_parse_filename_edge_cases() {
+  local out rc
+  out=$(libBIDSsh_parse_filename --help)
+  assert_contains "Usage: libBIDSsh_parse_filename" "$out" "parse_filename --help prints usage" || return 1
+  rc=0; libBIDSsh_parse_filename 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "parse_filename with 0 args returns 1" || return 1
+  rc=0; libBIDSsh_parse_filename "a" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "parse_filename with 1 arg returns 1" || return 1
+  declare -A info=()
+  rc=0; libBIDSsh_parse_filename "a" info "r" "extra" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "parse_filename with 4 args returns 1" || return 1
+
+  # Dotted entity with .func.gii must keep entities and longest schema extension.
+  libBIDSsh_parse_filename "/d/sub-01/func/sub-01_acq-a.b_hemi-L_bold.func.gii" info "/d"
+  assert_equals "acq-a.b" "${info[acq]:-}" "dotted acq with .func.gii" || return 1
+  assert_equals "hemi-L" "${info[hemi]:-}" "hemi with .func.gii" || return 1
+  assert_equals "bold" "${info[suffix]:-}" "suffix with .func.gii" || return 1
+  assert_equals "func.gii" "${info[extension]:-}" "extension is func.gii" || return 1
+
+  # Derivative surface/transform extensions (.surf.gii, .h5, .csv).
+  libBIDSsh_parse_filename "/d/derivatives/prep/sub-01/anat/sub-01_hemi-L_pial.surf.gii" info "/d"
+  assert_equals "surf.gii" "${info[extension]:-}" ".surf.gii extension" || return 1
+  assert_equals "pial" "${info[suffix]:-}" ".surf.gii suffix" || return 1
+  libBIDSsh_parse_filename "/d/derivatives/prep/sub-01/anat/sub-01_from-T1w_to-MNI_mode-image_xfm.h5" info "/d"
+  assert_equals "from-T1w" "${info[from]:-}" "from entity" || return 1
+  assert_equals "to-MNI" "${info[to]:-}" "to entity" || return 1
+  assert_equals "mode-image" "${info[mode]:-}" "mode entity" || return 1
+  assert_equals "h5" "${info[extension]:-}" ".h5 extension" || return 1
+
+  # Derivative pipeline named like a datatype must NOT set datatype.
+  libBIDSsh_parse_filename "/d/derivatives/anat/dataset_description.json" info "/d"
+  assert_equals "anat" "${info[derivatives]:-}" "derivatives=anat" || return 1
+  assert_equals "NA" "${info[datatype]:-}" "derivatives/anat/ root has datatype NA" || return 1
+  libBIDSsh_parse_filename "/d/derivatives/phenotype/sub-01_T1w.nii.gz" info "/d"
+  assert_equals "phenotype" "${info[derivatives]:-}" "derivatives=phenotype" || return 1
+  assert_equals "NA" "${info[datatype]:-}" "derivatives/phenotype/ root has datatype NA" || return 1
+  assert_equals "sub-01" "${info[sub]:-}" "derivatives/phenotype/ file parses sub-01" || return 1
+  assert_equals "T1w" "${info[suffix]:-}" "derivatives/phenotype/ file parses suffix T1w" || return 1
+
+  # Extensionless files get extension=NA.
+  libBIDSsh_parse_filename "/d/README" info "/d"
+  assert_equals "NA" "${info[extension]:-}" "extensionless README has extension=NA" || return 1
+  assert_equals "README" "${info[suffix]:-}" "extensionless README has suffix=README" || return 1
+  libBIDSsh_parse_filename "/d/sub-01/meg/sub-01_task-rest_meg" info "/d"
+  assert_equals "NA" "${info[extension]:-}" "BTI *_meg dir has extension=NA" || return 1
+  assert_equals "meg" "${info[suffix]:-}" "BTI *_meg dir has suffix=meg" || return 1
+  assert_equals "meg" "${info[datatype]:-}" "BTI *_meg dir has datatype=meg" || return 1
+  assert_equals "sub-01" "${info[sub]:-}" "BTI *_meg dir has sub-01" || return 1
+
+  # Empty stem (e.g. '.json') must not crash with bad array subscript.
+  libBIDSsh_parse_filename "/d/.json" info "/d"
+  assert_equals "json" "${info[extension]:-}" "empty stem extension is json" || return 1
+  assert_equals "NA" "${info[suffix]:-}" "empty stem suffix is NA" || return 1
+  return 0
+}
+
+# shellcheck disable=SC2016
+test_custom_entities_overrides_and_validation() {
+  command -v jq >/dev/null 2>&1 || skip_test "jq not found"
+  local root
+  root=$(mktemp -d "${test_tmpdir}/custom_ov.XXXXXX")
+  mkdir -p "${root}/c1" "${root}/c2" "${root}/ds/sub-01/anat"
+  : >"${root}/ds/sub-01/anat/sub-01_bp-chest_zz-val1_T1w.nii.gz"
+  printf '%s' '{"entities":[{"key":"bp","name":"bodypart"}]}' >"${root}/c1/e.json"
+  printf '%s' '{"entities":[{"key":"zz","name":"custom_zz"}]}' >"${root}/c2/e.json"
+
+  # LIBBIDSSH_CUSTOM_DIR loads custom entities and populates row values.
+  local tbl
+  tbl=$(LIBBIDSSH_CUSTOM_DIR="${root}/c1" libBIDSsh_parse_bids_to_table "${root}/ds")
+  local -a vals=()
+  libBIDSsh_table_column_to_array "$tbl" "bodypart" vals
+  assert_equals "bp-chest" "${vals[*]}" "LIBBIDSSH_CUSTOM_DIR populates custom entity row value" || return 1
+
+  # --custom-entities overrides LIBBIDSSH_CUSTOM_DIR.
+  tbl=$(LIBBIDSSH_CUSTOM_DIR="${root}/c1" libBIDSsh_parse_bids_to_table --custom-entities "${root}/c2" "${root}/ds")
+  libBIDSsh_table_column_to_array "$tbl" "custom_zz" vals
+  assert_equals "zz-val1" "${vals[*]}" "--custom-entities overrides LIBBIDSSH_CUSTOM_DIR" || return 1
+  local rc=0
+  libBIDSsh_table_columns --has "bodypart" "$tbl" || rc=$?
+  assert_equals "1" "$rc" "overridden LIBBIDSSH_CUSTOM_DIR column is absent" || return 1
+
+  # Explicit missing directory or empty --custom-entities arg must fail.
+  rc=0; libBIDSsh_parse_bids_to_table --custom-entities "${root}/no_such" "${root}/ds" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "missing --custom-entities dir returns 1" || return 1
+  rc=0; LIBBIDSSH_CUSTOM_DIR="${root}/no_such" libBIDSsh_parse_bids_to_table "${root}/ds" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "missing LIBBIDSSH_CUSTOM_DIR returns 1" || return 1
+  rc=0; libBIDSsh_parse_bids_to_table --custom-entities "" "${root}/ds" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "empty --custom-entities arg returns 1" || return 1
+  rc=0; libBIDSsh_parse_bids_to_table --custom-entities 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "missing --custom-entities arg returns 1" || return 1
+
+  # Reserved internal keys and invalid key/name chars are skipped with warning.
+  mkdir -p "${root}/badkeys"
+  printf '%s' '{"entities":[
+    {"key":"path","name":"mypath"},
+    {"key":"_key_order","name":"myorder"},
+    {"key":"bp*","name":"glob_name"},
+    {"key":"a b","name":"space_key"},
+    {"key":"ok","name":"bad;name"},
+    {"key":"ok2","name":"good_name"}
+  ]}' >"${root}/badkeys/e.json"
+  local err
+  tbl=$(libBIDSsh_parse_bids_to_table --custom-entities "${root}/badkeys" "${root}/ds" 2>"${root}/bad.err")
+  err=$(<"${root}/bad.err")
+  assert_contains "Warning: skipping custom entity key 'path'" "$err" "reserved key 'path' skipped" || return 1
+  assert_contains "Warning: skipping invalid custom entity key '_key_order'" "$err" "invalid key '_key_order' skipped" || return 1
+  assert_contains "Warning: skipping invalid custom entity key 'bp*'" "$err" "glob key skipped" || return 1
+  assert_contains "Warning: skipping invalid custom entity name 'bad;name'" "$err" "invalid name skipped" || return 1
+  libBIDSsh_table_columns --has "good_name" "$tbl"
+  rc=0; libBIDSsh_table_columns --has "mypath" "$tbl" || rc=$?
+  assert_equals "1" "$rc" "reserved key 'path' must not add column 'mypath'" || return 1
+
+  # Non-array .entities object must be rejected with exit 1.
+  mkdir -p "${root}/badobj"
+  printf '%s' '{"entities":{"a":{"key":"zz","name":"zzname"}}}' >"${root}/badobj/e.json"
+  rc=0; libBIDSsh_parse_bids_to_table --custom-entities "${root}/badobj" "${root}/ds" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "non-array .entities object must return 1" || return 1
+
+  # Custom JSON without jq must return 1 with an error naming jq.
+  rc=0
+  err=$(PATH="${root}/empty_path" "${BASH}" -c '
+    source "$1"
+    libBIDSsh_parse_bids_to_table --custom-entities "$2" "$3"
+  ' _ "${test_dir}/libBIDS.sh" "${root}/c1" "${root}/ds" 2>&1 >/dev/null) || rc=$?
+  assert_equals "1" "$rc" "custom JSON without jq must return 1" || return 1
+  assert_contains "jq is required" "$err" "missing jq error message" || return 1
+  return 0
+}
+
+test_bids_raw_and_derivative_coverage() {
+  local root
+  root=$(mktemp -d "${test_tmpdir}/cov.XXXXXX")
+  mkdir -p "${root}/sub-01/meg/sub-01_task-rest_meg" \
+    "${root}/sub-01/ieeg/sub-01_task-rest_ieeg.mefd" \
+    "${root}/sub-01/anat/fake_T1w.nii.gz" \
+    "${root}/derivatives/fmriprep/sub-01/anat" \
+    "${root}/derivatives/fmriprep/sub-01/func"
+  : >"${root}/dataset_description.json"
+  : >"${root}/genetic_info.json"
+  : >"${root}/sub-01/meg/sub-01_task-rest_meg/c,rfDC"
+  : >"${root}/sub-01/meg/sub-01_task-rest_meg/sub-01_task-rest_meg.json"
+  : >"${root}/sub-01/meg/sub-01_headshape.sfp"
+  : >"${root}/sub-01/ieeg/sub-01_task-rest_ieeg.mefd/inner_ieeg.json"
+  : >"${root}/sub-01/anat/fake_T1w.nii.gz/inside_T1w.nii.gz"
+  ln -s "/nonexistent/git-annex/object" "${root}/sub-01/anat/sub-01_T1w.nii.gz"
+  : >"${root}/derivatives/fmriprep/sub-01/anat/sub-01_from-T1w_to-MNI152_mode-image_xfm.h5"
+  : >"${root}/derivatives/fmriprep/sub-01/anat/sub-01_from-T1w_to-MNI152_mode-image_xfm.txt"
+  : >"${root}/derivatives/fmriprep/sub-01/anat/sub-01_hemi-L_pial.surf.gii"
+  : >"${root}/derivatives/fmriprep/sub-01/anat/sub-01_hemi-L_inflated.surf.gii"
+  : >"${root}/derivatives/fmriprep/sub-01/anat/sub-01_hemi-L_midthickness.surf.gii"
+  : >"${root}/derivatives/fmriprep/sub-01/anat/sub-01_hemi-L_smoothwm.surf.gii"
+  : >"${root}/derivatives/fmriprep/sub-01/anat/sub-01_hemi-L_sphere.surf.gii"
+  : >"${root}/derivatives/fmriprep/sub-01/anat/sub-01_hemi-L_white.surf.gii"
+  : >"${root}/derivatives/fmriprep/sub-01/func/sub-01_task-rest_boldref.nii.gz"
+  : >"${root}/derivatives/fmriprep/sub-01/func/sub-01_task-rest_desc-confounds_timeseries.tsv"
+  : >"${root}/derivatives/fmriprep/sub-01/func/sub-01_task-rest_desc-confounds_timeseries.json"
+  : >"${root}/derivatives/fmriprep/sub-01/func/sub-01_task-rest_desc-MELODIC_mixing.tsv"
+  : >"${root}/derivatives/fmriprep/sub-01/func/sub-01_task-rest_AROMAnoiseICs.csv"
+
+  local tbl
+  tbl=$(libBIDSsh_parse_bids_to_table "$root")
+  assert_equals "43" "$(head -n 1 <<<"$tbl" | awk -F'\t' '{print NF}')" "standard header has 43 columns" || return 1
+  libBIDSsh_table_columns --has "from" "$tbl"
+  libBIDSsh_table_columns --has "to" "$tbl"
+  libBIDSsh_table_columns --has "mode" "$tbl"
+
+  # Raw schema additions: genetic_info, BTI *_meg dir, *_headshape.*, .mefd, broken symlink.
+  assert_contains "genetic_info.json" "$tbl" "genetic_info.json matched" || return 1
+  assert_contains $'meg\tNA\t'"${root}/sub-01/meg/sub-01_task-rest_meg" "$tbl" "BTI *_meg dir matched with extension=NA" || return 1
+  if [[ "$tbl" == *"sub-01_task-rest_meg/sub-01_task-rest_meg.json"* ]]; then
+    echo "    Assertion failed: files inside BTI *_meg dir must be pruned"
+    return 1
+  fi
+  assert_contains $'headshape\tsfp\t'"${root}/sub-01/meg/sub-01_headshape.sfp" "$tbl" "headshape.sfp matched" || return 1
+  assert_contains $'ieeg\tmefd\t'"${root}/sub-01/ieeg/sub-01_task-rest_ieeg.mefd" "$tbl" ".mefd dir matched" || return 1
+  if [[ "$tbl" == *"inner_ieeg.json"* ]]; then
+    echo "    Assertion failed: files inside .mefd dir must be pruned"
+    return 1
+  fi
+  assert_contains "${root}/sub-01/anat/sub-01_T1w.nii.gz" "$tbl" "broken symlink (git-annex/DataLad) matched" || return 1
+  # Non-recording directory named fake_T1w.nii.gz/ must NOT be emitted as a row.
+  local fake_dir_rows
+  fake_dir_rows=$(libBIDSsh_table_filter "$tbl" -e "path:${root}/sub-01/anat/fake_T1w.nii.gz" | libBIDSsh_table_row_count)
+  assert_equals "0" "$fake_dir_rows" "non-recording directory fake_T1w.nii.gz/ must not be a row" || return 1
+
+  # Derivative coverage: xfm, surf.gii, boldref, timeseries, mixing, AROMAnoiseICs.
+  local xfm_row
+  xfm_row=$(libBIDSsh_table_filter "$tbl" -e "extension:h5" -c "derivatives,from,to,mode,suffix,extension" | sed -n 2p)
+  assert_equals $'fmriprep\tfrom-T1w\tto-MNI152\tmode-image\txfm\th5' "$xfm_row" "derivative xfm.h5 entities parsed" || return 1
+  assert_equals "6" "$(libBIDSsh_table_filter "$tbl" -e "extension:surf.gii" | libBIDSsh_table_row_count)" \
+    "all 6 surface suffixes (.surf.gii) matched" || return 1
+  assert_equals "1" "$(libBIDSsh_table_filter "$tbl" -e "suffix:boldref" | libBIDSsh_table_row_count)" "boldref matched" || return 1
+  assert_equals "2" "$(libBIDSsh_table_filter "$tbl" -e "suffix:timeseries" | libBIDSsh_table_row_count)" "timeseries matched" || return 1
+  assert_equals "1" "$(libBIDSsh_table_filter "$tbl" -e "suffix:mixing" | libBIDSsh_table_row_count)" "mixing matched" || return 1
+  assert_equals "1" "$(libBIDSsh_table_filter "$tbl" -e "suffix:AROMAnoiseICs" | libBIDSsh_table_row_count)" "AROMAnoiseICs matched" || return 1
+
+  # Real bids-examples checks: genetics_ukbb genetic_info.json + ds000001-fmriprep derivatives.
+  local gen_tbl fmri_tbl
+  gen_tbl=$(libBIDSsh_parse_bids_to_table "${bids_examples}/genetics_ukbb")
+  assert_equals "1" "$(libBIDSsh_table_filter "$gen_tbl" -e "suffix:genetic_info" | libBIDSsh_table_row_count)" \
+    "genetics_ukbb genetic_info.json matched" || return 1
+  fmri_tbl=$(libBIDSsh_parse_bids_to_table --no-bidsignore "${bids_examples}/ds000001-fmriprep")
+  assert_equals "48" "$(libBIDSsh_table_filter "$fmri_tbl" -e "suffix:xfm" | libBIDSsh_table_row_count)" \
+    "ds000001-fmriprep xfm files matched" || return 1
+  assert_equals "24" "$(libBIDSsh_table_filter "$fmri_tbl" -e "suffix:timeseries" | libBIDSsh_table_row_count)" \
+    "ds000001-fmriprep timeseries files matched" || return 1
+
+  # Empty (0-file) dataset, leading '-' path via '--', and path with spaces/[1].
+  local empty_ds="${root}/empty_ds"
+  mkdir -p "$empty_ds"
+  local empty_tbl
+  empty_tbl=$(libBIDSsh_parse_bids_to_table "$empty_ds")
+  assert_equals "0" "$(libBIDSsh_table_row_count "$empty_tbl")" "0-file dataset returns header-only" || return 1
+
+  local dash_parent="${root}/dash_parent"
+  mkdir -p "${dash_parent}/-dash_ds/sub-01/anat" "${dash_parent}/sp [1]/sub-01/anat"
+  : >"${dash_parent}/-dash_ds/sub-01/anat/sub-01_T1w.nii.gz"
+  : >"${dash_parent}/sp [1]/sub-01/anat/sub-01_T1w.nii.gz"
+  local dash_cnt sp_cnt
+  dash_cnt=$(cd "$dash_parent" && libBIDSsh_parse_bids_to_table -- -dash_ds | libBIDSsh_table_row_count)
+  assert_equals "1" "$dash_cnt" "-- allows leading '-' dataset directory" || return 1
+  sp_cnt=$(libBIDSsh_parse_bids_to_table "${dash_parent}/sp [1]" | libBIDSsh_table_row_count)
+  assert_equals "1" "$sp_cnt" "dataset path with spaces and '[1]' parses cleanly" || return 1
+
+  # Parser error paths and --help.
+  local out rc
+  out=$(libBIDSsh_parse_bids_to_table --help)
+  assert_contains "Usage: libBIDS.sh" "$out" "parse_bids_to_table --help works" || return 1
+  rc=0; libBIDSsh_parse_bids_to_table 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "parse_bids_to_table with 0 args returns 1" || return 1
+  rc=0; libBIDSsh_parse_bids_to_table "${root}/nonexistent" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "parse_bids_to_table nonexistent dir returns 1" || return 1
+  rc=0; libBIDSsh_parse_bids_to_table --unknown-flag "$empty_ds" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "parse_bids_to_table unknown flag returns 1" || return 1
+  rc=0; libBIDSsh_parse_bids_to_table "$empty_ds" "$empty_ds" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "parse_bids_to_table extra arg returns 1" || return 1
+  return 0
+}
+
+test_json_sidecar_exact_and_inheritance() {
+  # Exact-stem join bug repros: nested derivatives with same innermost pipeline,
+  # unrecognized tokens (foo-1 vs foo-2), pre-filtered table, unmatched JSON,
+  # and shared multi-file DWI sidecar.
+  local root
+  root=$(mktemp -d "${test_tmpdir}/json_join.XXXXXX")
+  mkdir -p \
+    "${root}/derivatives/a/derivatives/b/sub-01/anat" \
+    "${root}/derivatives/c/derivatives/b/sub-01/anat" \
+    "${root}/sub-01/anat" "${root}/sub-01/dwi"
+  local f
+  for f in \
+    derivatives/a/derivatives/b/sub-01/anat/sub-01_T1w.nii.gz \
+    derivatives/a/derivatives/b/sub-01/anat/sub-01_T1w.json \
+    derivatives/c/derivatives/b/sub-01/anat/sub-01_T1w.nii.gz \
+    derivatives/c/derivatives/b/sub-01/anat/sub-01_T1w.json \
+    sub-01/anat/sub-01_foo-1_T1w.nii.gz \
+    sub-01/anat/sub-01_foo-1_T1w.json \
+    sub-01/anat/sub-01_foo-2_T1w.nii.gz \
+    sub-01/anat/sub-01_foo-2_T1w.json \
+    sub-01/anat/orphan_T1w.json \
+    sub-01/dwi/sub-01_dwi.nii.gz \
+    sub-01/dwi/sub-01_dwi.bval \
+    sub-01/dwi/sub-01_dwi.bvec \
+    sub-01/dwi/sub-01_dwi.json; do
+    : >"${root}/${f}"
+  done
+
+  local tbl linked jp
+  tbl=$(libBIDSsh_parse_bids_to_table "$root")
+  linked=$(libBIDSsh_table_link_json "$tbl")
+
+  jp=$(libBIDSsh_table_filter "$linked" -e "path:${root}/derivatives/a/derivatives/b/sub-01/anat/sub-01_T1w.nii.gz" -c json_path | sed -n 2p)
+  assert_equals "${root}/derivatives/a/derivatives/b/sub-01/anat/sub-01_T1w.json" "$jp" \
+    "nested derivative a/b gets its own JSON sidecar" || return 1
+  jp=$(libBIDSsh_table_filter "$linked" -e "path:${root}/derivatives/c/derivatives/b/sub-01/anat/sub-01_T1w.nii.gz" -c json_path | sed -n 2p)
+  assert_equals "${root}/derivatives/c/derivatives/b/sub-01/anat/sub-01_T1w.json" "$jp" \
+    "nested derivative c/b gets its own JSON sidecar" || return 1
+  jp=$(libBIDSsh_table_filter "$linked" -e "path:${root}/sub-01/anat/sub-01_foo-1_T1w.nii.gz" -c json_path | sed -n 2p)
+  assert_equals "${root}/sub-01/anat/sub-01_foo-1_T1w.json" "$jp" "unrecognized foo-1 keeps own JSON" || return 1
+  jp=$(libBIDSsh_table_filter "$linked" -e "path:${root}/sub-01/anat/sub-01_foo-2_T1w.nii.gz" -c json_path | sed -n 2p)
+  assert_equals "${root}/sub-01/anat/sub-01_foo-2_T1w.json" "$jp" "unrecognized foo-2 keeps own JSON" || return 1
+  jp=$(libBIDSsh_table_filter "$linked" -e "path:${root}/sub-01/anat/orphan_T1w.json" -c json_path | sed -n 2p)
+  assert_equals "${root}/sub-01/anat/orphan_T1w.json" "$jp" "unmatched JSON row kept with own json_path" || return 1
+  assert_equals "3" "$(libBIDSsh_table_filter "$linked" -e "json_path:${root}/sub-01/dwi/sub-01_dwi.json" | libBIDSsh_table_row_count)" \
+    "shared dwi.json links to nii.gz, bval, and bvec" || return 1
+
+  # Pre-filtered table missing entity columns still joins by exact stem.
+  local slim
+  slim=$(libBIDSsh_table_filter "$tbl" -c "subject,extension,path" | libBIDSsh_table_link_json)
+  jp=$(libBIDSsh_table_filter "$slim" -e "path:${root}/sub-01/anat/sub-01_foo-1_T1w.nii.gz" -c json_path | sed -n 2p)
+  assert_equals "${root}/sub-01/anat/sub-01_foo-1_T1w.json" "$jp" "pre-filtered table joins by exact stem" || return 1
+
+  # Missing required columns error + gawk --posix stderr append preservation.
+  local errlog="${root}/append.err"
+  printf 'KEEP_LOG\n' >"$errlog"
+  local rc=0
+  if command -v gawk >/dev/null 2>&1; then
+    local awkdir="${root}/posix_awk"
+    mkdir -p "$awkdir"
+    printf '#!/bin/sh\nexec gawk --posix "$@"\n' >"${awkdir}/awk"
+    chmod +x "${awkdir}/awk"
+    PATH="${awkdir}:${PATH}" libBIDSsh_table_link_json $'subject\nsub-01' >/dev/null 2>>"$errlog" || rc=$?
+  else
+    libBIDSsh_table_link_json $'subject\nsub-01' >/dev/null 2>>"$errlog" || rc=$?
+  fi
+  assert_equals "1" "$rc" "missing extension/path returns 1" || return 1
+  assert_contains "KEEP_LOG" "$(<"$errlog")" "gawk --posix error must not truncate appended stderr log" || return 1
+  assert_contains "Required columns" "$(<"$errlog")" "error mentions required columns" || return 1
+
+  # BIDS Inheritance Principle (--inherit, resolve_sidecars, load_inherited).
+  local inh="${test_tmpdir}/inherit_ds"
+  mkdir -p "${inh}/sub-01/func" "${inh}/sub-02/func" "${inh}/derivatives/prep/sub-01/func"
+  printf '%s\n' '{"A": "root_bold", "B": "root_bold", "C": "root_bold"}' >"${inh}/bold.json"
+  printf '%s\n' '{"B": "root_task", "C": "root_task", "TaskName": "rest"}' >"${inh}/task-rest_bold.json"
+  printf '%s\n' '{"C": "sub01_task"}' >"${inh}/sub-01/sub-01_task-rest_bold.json"
+  printf '%s\n' '{"RepetitionTime": 1.5}' >"${inh}/sub-01/func/sub-01_task-rest_run-1_bold.json"
+  : >"${inh}/sub-01/func/sub-01_task-rest_run-1_bold.nii.gz"
+  : >"${inh}/sub-01/func/sub-01_task-rest_run-2_bold.nii.gz"
+  : >"${inh}/sub-02/func/sub-02_task-rest_bold.nii.gz"
+  : >"${inh}/derivatives/prep/sub-01/func/sub-01_task-rest_bold.nii.gz"
+  printf '%s\n' '{"DerivOnly": true}' >"${inh}/derivatives/prep/bold.json"
+
+  local inh_tbl inh_linked
+  inh_tbl=$(libBIDSsh_parse_bids_to_table "$inh")
+  inh_linked=$(libBIDSsh_table_link_json --inherit "$inh_tbl")
+  jp=$(libBIDSsh_table_filter "$inh_linked" -e "path:${inh}/sub-01/func/sub-01_task-rest_run-1_bold.nii.gz" -c json_path | sed -n 2p)
+  assert_equals "${inh}/sub-01/func/sub-01_task-rest_run-1_bold.json" "$jp" "--inherit prefers exact stem match" || return 1
+  jp=$(libBIDSsh_table_filter "$inh_linked" -e "path:${inh}/sub-01/func/sub-01_task-rest_run-2_bold.nii.gz" -c json_path | sed -n 2p)
+  assert_equals "${inh}/sub-01/sub-01_task-rest_bold.json" "$jp" "--inherit picks deepest ancestor sidecar" || return 1
+  jp=$(libBIDSsh_table_filter "$inh_linked" -e "path:${inh}/sub-02/func/sub-02_task-rest_bold.nii.gz" -c json_path | sed -n 2p)
+  assert_equals "${inh}/task-rest_bold.json" "$jp" "--inherit picks more-specific root sidecar" || return 1
+  jp=$(libBIDSsh_table_filter "$inh_linked" -e "path:${inh}/derivatives/prep/sub-01/func/sub-01_task-rest_bold.nii.gz" -c json_path | sed -n 2p)
+  assert_equals "${inh}/derivatives/prep/bold.json" "$jp" "--inherit isolates derivative pipeline root" || return 1
+
+  # Real bids-examples/ds001: --inherit resolves root task-balloonanalogrisktask_bold.json.
+  local ds1_inh
+  ds1_inh=$(libBIDSsh_parse_bids_to_table "${bids_examples}/ds001" |
+    libBIDSsh_table_link_json --inherit |
+    libBIDSsh_table_filter -e "suffix:bold" -e "extension:nii.gz")
+  assert_equals "0" "$(libBIDSsh_table_filter "$ds1_inh" -e "json_path:NA" | libBIDSsh_table_row_count)" \
+    "ds001: all BOLD files inherit root JSON with --inherit" || return 1
+
+  # Regression: --inherit must NOT link root sidecar onto non-inheritable phenotype/ table.
+  mkdir -p "${inh}/phenotype"
+  : >"${inh}/phenotype/bold.tsv"
+  inh_tbl=$(libBIDSsh_parse_bids_to_table "$inh")
+  inh_linked=$(libBIDSsh_table_link_json --inherit "$inh_tbl")
+  jp=$(libBIDSsh_table_filter "$inh_linked" -e "path:${inh}/phenotype/bold.tsv" -c json_path | sed -n 2p)
+  assert_equals "NA" "$jp" "--inherit must not link root bold.json onto phenotype/bold.tsv" || return 1
+  local -a pheno_sc=()
+  libBIDSsh_json_resolve_sidecars "${inh}/phenotype/bold.tsv" "$inh" pheno_sc
+  assert_equals "0" "${#pheno_sc[@]}" "resolve_sidecars returns 0 sidecars for phenotype/bold.tsv" || return 1
+
+  # libBIDSsh_json_resolve_sidecars ordering (shallowest -> deepest) + derivative boundary.
+  local -a sidecars=()
+  libBIDSsh_json_resolve_sidecars "${inh}/sub-01/func/sub-01_task-rest_run-1_bold.nii.gz" "$inh" sidecars
+  assert_equals "4" "${#sidecars[@]}" "resolve_sidecars finds all 4 inheritance levels" || return 1
+  assert_equals "${inh}/bold.json" "${sidecars[0]}" "sidecar[0] is root bold.json" || return 1
+  assert_equals "${inh}/task-rest_bold.json" "${sidecars[1]}" "sidecar[1] is root task-rest_bold.json" || return 1
+  assert_equals "${inh}/sub-01/sub-01_task-rest_bold.json" "${sidecars[2]}" "sidecar[2] is sub-01 sidecar" || return 1
+  assert_equals "${inh}/sub-01/func/sub-01_task-rest_run-1_bold.json" "${sidecars[3]}" "sidecar[3] is exact sidecar" || return 1
+
+  libBIDSsh_json_resolve_sidecars "${inh}/derivatives/prep/sub-01/func/sub-01_task-rest_bold.nii.gz" "$inh" sidecars
+  assert_equals "1" "${#sidecars[@]}" "derivative resolve_sidecars stops at pipeline root" || return 1
+  assert_equals "${inh}/derivatives/prep/bold.json" "${sidecars[0]}" "derivative sidecar is prep/bold.json" || return 1
+
+  rc=0; libBIDSsh_json_resolve_sidecars "/outside/sub-01_T1w.nii.gz" "$inh" sidecars 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "resolve_sidecars outside root returns 1" || return 1
+  assert_contains "Usage: libBIDSsh_json_resolve_sidecars" "$(libBIDSsh_json_resolve_sidecars --help)" \
+    "resolve_sidecars --help works" || return 1
+
+  # libBIDSsh_json_load_inherited root-to-leaf merge (synthetic + real volume_timing).
+  if command -v jq >/dev/null 2>&1; then
+    declare -A meta=([stale]="x")
+    libBIDSsh_json_load_inherited "${inh}/sub-01/func/sub-01_task-rest_run-1_bold.nii.gz" "$inh" meta
+    assert_equals "string:root_bold" "${meta[A]:-}" "inherited A from root bold.json" || return 1
+    assert_equals "string:root_task" "${meta[B]:-}" "B overridden by root task-rest_bold.json" || return 1
+    assert_equals "string:sub01_task" "${meta[C]:-}" "C overridden by sub-01 sidecar" || return 1
+    assert_equals "number:1.5" "${meta[RepetitionTime]:-}" "RepetitionTime from exact sidecar" || return 1
+    assert_equals "NA" "${meta[stale]:-NA}" "stale key cleared" || return 1
+
+    # No matching sidecars clears target array and returns 0.
+    : >"${inh}/sub-01/anat_only_T2w.nii.gz"
+    libBIDSsh_json_load_inherited "${inh}/sub-01/anat_only_T2w.nii.gz" "$inh" meta
+    assert_equals "0" "${#meta[@]}" "no sidecars clears target array" || return 1
+
+    # Real volume_timing dataset: merges TaskName (root) + RepetitionTime (local).
+    local vt="${bids_examples}/volume_timing"
+    libBIDSsh_json_load_inherited "${vt}/sub-01/func/sub-01_task-rest_acq-dense_bold.nii.gz" "$vt" meta
+    assert_equals "string:rest" "${meta[TaskName]:-}" "volume_timing inherits TaskName from root" || return 1
+    assert_contains "number:1" "${meta[RepetitionTime]:-}" "volume_timing keeps local RepetitionTime" || return 1
+
+    # Regression: 0-byte root JSON + 2-doc JSONL leaf pair must be rejected (exit 1).
+    local bad_inh="${test_tmpdir}/bad_inh_pair"
+    mkdir -p "${bad_inh}/sub-01/func"
+    : >"${bad_inh}/bold.json"
+    printf '%s\n%s\n' '{"a": 1}' '{"b": 2}' >"${bad_inh}/sub-01/func/sub-01_task-rest_bold.json"
+    : >"${bad_inh}/sub-01/func/sub-01_task-rest_bold.nii.gz"
+    meta=([stale]="1")
+    rc=0; libBIDSsh_json_load_inherited "${bad_inh}/sub-01/func/sub-01_task-rest_bold.nii.gz" "$bad_inh" meta 2>/dev/null || rc=$?
+    assert_equals "1" "$rc" "0-byte + multi-doc JSON pair must return 1" || return 1
+    assert_equals "0" "${#meta[@]}" "0-byte + multi-doc error clears target array" || return 1
+
+    assert_contains "Usage: libBIDSsh_json_load_inherited" "$(libBIDSsh_json_load_inherited --help)" \
+      "json_load_inherited --help works" || return 1
+  fi
+  return 0
+}
+
+test_json_empty_and_multidoc_errors() {
+  command -v jq >/dev/null 2>&1 || skip_test "jq not found"
+  local dir rc
+  dir="$(mktemp -d "${test_tmpdir}/json_edge.XXXXXX")"
+  : >"${dir}/zero.json"
+  printf '%s\n%s\n' '{"a": 1}' '{"b": 2}' >"${dir}/jsonl.json"
+  printf '%s\n' '{}' >"${dir}/empty_obj.json"
+  printf '%s\n' 'true' >"${dir}/top_bool.json"
+  printf '%s\n' 'null' >"${dir}/top_null.json"
+  printf '%s\n' '"hello"' >"${dir}/top_str.json"
+  printf '%s\n' '42' >"${dir}/top_num.json"
+
+  declare -A data=([stale]="1")
+  rc=0; libBIDSsh_json_to_associative_array "${dir}/zero.json" data 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "0-byte empty JSON file must return 1" || return 1
+  assert_equals "0" "${#data[@]}" "0-byte error clears array" || return 1
+
+  data=([stale]="1")
+  rc=0; libBIDSsh_json_to_associative_array "${dir}/jsonl.json" data 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "multi-doc JSONL must return 1" || return 1
+  assert_equals "0" "${#data[@]}" "multi-doc error clears array" || return 1
+
+  # Valid empty object {} returns 0 with 0 keys (and works under set -u on Bash 4.3).
+  data=([stale]="1")
+  libBIDSsh_json_to_associative_array "${dir}/empty_obj.json" data
+  assert_equals "0" "${#data[@]}" "valid empty JSON object gives 0 keys and rc=0" || return 1
+
+  local f
+  for f in top_bool.json top_null.json top_str.json top_num.json; do
+    rc=0; libBIDSsh_json_to_associative_array "${dir}/${f}" data 2>/dev/null || rc=$?
+    assert_equals "1" "$rc" "top-level non-object ${f} must return 1" || return 1
+  done
+
+  rc=0; libBIDSsh_json_to_associative_array "${dir}/missing.json" data 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "missing JSON file returns 1" || return 1
+  rc=0; libBIDSsh_json_to_associative_array 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "0 args returns 1" || return 1
+  rc=0; libBIDSsh_json_to_associative_array "${dir}/empty_obj.json" data extra 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "extra arg returns 1" || return 1
+  assert_contains "Usage: libBIDSsh_json_to_associative_array" "$(libBIDSsh_json_to_associative_array --help)" \
+    "json_to_associative_array --help works" || return 1
+  return 0
+}
+
+test_bidsignore_edge_cases_and_symlinks() {
+  # Direct _libBIDSsh_compile_bidsignore_line tests: POSIX classes, escaped ],
+  # negated bracket excluding '/', escaped trailing space, double trailing '/',
+  # comments, leading escapes, and CRLF.
+  _LIBBIDSSH_BIDSIGNORE_REGEX=()
+  _LIBBIDSSH_BIDSIGNORE_NEG=()
+  _LIBBIDSSH_BIDSIGNORE_HAS_USER_NEG=0
+  local p
+  for p in '# comment' '\#literal_hash' '\!literal_bang' '[[:digit:].].txt' \
+    '[[:digit:]*].dat' 'a[\]]b' 'a[!b]c' $'crlf_hit\r' 'trail_esc\ ' 'trail_bs\\ ' 'dblslash//'; do
+    _libBIDSsh_compile_bidsignore_line "$p" 1
+  done
+  _chk_ign() {
+    local got=1
+    if _libBIDSsh_path_is_ignored "$1"; then got=0; fi
+    assert_equals "$2" "$got" "$3"
+  }
+  _chk_ign "# comment" 1 "comment line ignored" || return 1
+  _chk_ign "#literal_hash" 0 "escaped leading #" || return 1
+  _chk_ign "!literal_bang" 0 "escaped leading !" || return 1
+  _chk_ign "5.txt" 0 "[[:digit:].] matches digit" || return 1
+  _chk_ign "..txt" 0 "[[:digit:].] matches literal dot" || return 1
+  _chk_ign "\\.txt" 1 "[[:digit:].] must not match backslash" || return 1
+  _chk_ign "7.dat" 0 "[[:digit:]*] matches digit" || return 1
+  _chk_ign "*.dat" 0 "[[:digit:]*] matches literal star" || return 1
+  _chk_ign "a]b" 0 "escaped \\] inside brackets matches ']'" || return 1
+  _chk_ign "aXc" 0 "negated [!b] matches 'X'" || return 1
+  _chk_ign "a/c" 1 "negated [!b] must never match '/'" || return 1
+  _chk_ign "crlf_hit" 0 "CRLF trailing \\r stripped" || return 1
+  _chk_ign "trail_esc " 0 "odd-backslash escaped trailing space kept" || return 1
+  _chk_ign "trail_esc" 1 "odd-backslash pattern requires trailing space" || return 1
+  _chk_ign "trail_bs\\" 0 "even-backslash strips trailing space and keeps literal \\" || return 1
+  _chk_ign "dblslash/file" 0 "double trailing slash matches directory contents" || return 1
+  _chk_ign "dblslash" 1 "double trailing slash is directory-only" || return 1
+
+  # Dot-directory negation in .bidsignore and /docs/, /logs/ default ignores.
+  local root
+  root=$(mktemp -d "${test_tmpdir}/ign_edge.XXXXXX")
+  mkdir -p "${root}/.hidden" "${root}/docs" "${root}/logs" "${root}/sub-01/anat"
+  : >"${root}/.hidden/sub-01_T1w.nii.gz"
+  : >"${root}/docs/sub-01_T1w.json"
+  : >"${root}/logs/sub-01_T1w.json"
+  : >"${root}/sub-01/anat/sub-01_T1w.nii.gz"
+
+  local tbl
+  tbl=$(libBIDSsh_parse_bids_to_table "$root")
+  assert_equals "1" "$(libBIDSsh_table_row_count "$tbl")" "default drops .hidden/, docs/, logs/" || return 1
+
+  tbl=$(libBIDSsh_parse_bids_to_table --no-bidsignore "$root")
+  assert_equals "4" "$(libBIDSsh_table_row_count "$tbl")" "--no-bidsignore keeps .hidden/, docs/, logs/" || return 1
+
+  printf '%s\n' '!.hidden/sub-01_T1w.nii.gz' >"${root}/.bidsignore"
+  tbl=$(libBIDSsh_parse_bids_to_table "$root")
+  assert_equals "2" "$(libBIDSsh_table_row_count "$tbl")" "dot-dir negation re-includes .hidden file" || return 1
+  assert_contains ".hidden/sub-01_T1w.nii.gz" "$tbl" "re-included hidden file present" || return 1
+
+  # Symlinked subdirectory inside dataset with relative table vs absolute bidspath.
+  local base ext ds
+  base=$(mktemp -d "${test_tmpdir}/ign_sym.XXXXXX")
+  ext="${base}/external_anat"
+  ds="${base}/ds"
+  mkdir -p "$ext" "${ds}/sub-01"
+  : >"${ext}/sub-01_T1w.nii.gz"
+  ln -s "$ext" "${ds}/sub-01/anat"
+  printf '%s\n' 'sub-01/anat/*' >"${ds}/.bidsignore"
+  local rel_raw err applied
+  rel_raw=$(cd "$base" && libBIDSsh_parse_bids_to_table --no-bidsignore "ds")
+  applied=$(cd "$base" && libBIDSsh_table_apply_bidsignore "$rel_raw" "$ds" 2>"${base}/sym.err")
+  err=$(<"${base}/sym.err")
+  assert_equals "" "$err" "symlinked subdir relative table vs abs root produces no warning" || return 1
+  assert_equals "0" "$(libBIDSsh_table_row_count "$applied")" "sub-01/anat/* drops symlinked subdir row" || return 1
+
+  # apply_bidsignore flags, blank lines, and error handling.
+  local with_blanks="${rel_raw}"$'\n\n'
+  applied=$(cd "$base" && libBIDSsh_apply_bidsignore "$with_blanks" "$ds" --no-default-ignores 2>"${base}/sym.err")
+  assert_equals "" "$(<"${base}/sym.err")" "trailing blank lines produce no warning" || return 1
+  assert_equals "0" "$(libBIDSsh_table_row_count "$applied")" "--no-default-ignores still honors .bidsignore" || return 1
+
+  local rc=0
+  libBIDSsh_apply_bidsignore "$rel_raw" "${base}/no_such" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "apply_bidsignore nonexistent dir returns 1" || return 1
+  rc=0; libBIDSsh_apply_bidsignore "$rel_raw" "" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "apply_bidsignore empty dir returns 1" || return 1
+  rc=0; libBIDSsh_apply_bidsignore $'subject\nsub-01' "$ds" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "apply_bidsignore missing path column returns 1" || return 1
+  rc=0; libBIDSsh_apply_bidsignore "$rel_raw" "$ds" --bogus 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "apply_bidsignore unknown flag returns 1" || return 1
+  assert_contains "Usage: libBIDSsh_apply_bidsignore" "$(libBIDSsh_apply_bidsignore --help)" \
+    "apply_bidsignore --help works" || return 1
+  return 0
+}
+
+test_uniform_api_and_pipelines() {
+  # End-to-end Unix pipeline using uniform libBIDSsh_table_* aliases and stdin.
+  local count
+  count=$(libBIDSsh_parse_bids_to_table "${bids_examples}/ds001" |
+    libBIDSsh_table_link_json --inherit |
+    libBIDSsh_table_drop_na_columns |
+    libBIDSsh_table_filter -e "suffix:bold" -e "extension:nii.gz" |
+    libBIDSsh_table_apply_bidsignore "${bids_examples}/ds001" |
+    libBIDSsh_table_row_count)
+  assert_equals "48" "$count" "end-to-end piped pipeline returns 48 ds001 BOLD files" || return 1
+
+  # Explicit '-' stdin across table functions.
+  local tbl=$'subject\tsession\tsuffix\tpath\nsub-01\tNA\tT1w\ta.b+c[1]\nsub-010\tNA\tT1w\taXbYc1\n\n'
+  assert_equals "2" "$(printf '%s' "$tbl" | libBIDSsh_table_row_count -)" "row_count with '-' skips blank lines" || return 1
+  assert_equals "0" "$(libBIDSsh_table_row_count "")" "row_count of empty string is 0" || return 1
+  assert_equals "0" "$(libBIDSsh_table_row_count $'a\tb')" "row_count of header-only is 0" || return 1
+  assert_equals $'subject\tsession\tsuffix\tpath' "$(printf '%s' "$tbl" | libBIDSsh_table_columns - | paste -sd$'\t')" \
+    "table_columns lists header names via '-'" || return 1
+  printf '%s' "$tbl" | libBIDSsh_table_columns --has "subject"
+  local rc=0
+  printf '%s' "$tbl" | libBIDSsh_table_columns --has "missing_col" || rc=$?
+  assert_equals "1" "$rc" "table_columns --has returns 1 for missing column" || return 1
+
+  # table_filter: -e/--equals fixed-string match, long options, repeated -c/-d,
+  # numeric indices, blank-line skipping, and error rejections.
+  local out
+  out=$(printf '%s' "$tbl" | libBIDSsh_table_filter - -e "subject:sub-01" -e "path:a.b+c[1]" --columns "subject" --columns "path")
+  assert_equals $'subject\tpath\nsub-01\ta.b+c[1]' "$out" "-e exact match treats regex metachars literally and repeated --columns appends" || return 1
+  out=$(libBIDSsh_table_filter "$tbl" --equals "subject:sub-01" --invert --columns "1,3")
+  assert_equals $'subject\tsuffix\nsub-010\tT1w' "$out" "--equals + --invert + numeric indices + skips trailing blanks" || return 1
+  assert_equals "" "$(libBIDSsh_table_filter "")" "table_filter on empty string outputs empty" || return 1
+  rc=0; libBIDSsh_table_filter "$tbl" -c "" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "table_filter rejects empty -c" || return 1
+  rc=0; libBIDSsh_table_filter "$tbl" -d "" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "table_filter rejects empty -d" || return 1
+  rc=0; libBIDSsh_table_filter "$tbl" -e $'subject:a\nb' 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "table_filter rejects multiline -e" || return 1
+  rc=0; libBIDSsh_table_filter "$tbl" --bogus 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "table_filter rejects unknown flag" || return 1
+  assert_contains "Usage: libBIDSsh_table_filter" "$(libBIDSsh_table_filter --help)" "table_filter --help works" || return 1
+
+  # drop_na_columns / table_drop_na_columns: empty input, all-NA, extra arg.
+  assert_equals "" "$(libBIDSsh_table_drop_na_columns "")" "drop_na_columns on empty string outputs empty" || return 1
+  assert_equals "" "$(libBIDSsh_table_drop_na_columns $'a\tb\nNA\tNA')" "drop_na_columns on all-NA outputs empty" || return 1
+  rc=0; libBIDSsh_drop_na_columns "$tbl" extra 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "drop_na_columns rejects extra arg" || return 1
+  rc=0; libBIDSsh_drop_na_columns --bogus 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "drop_na_columns rejects unknown flag" || return 1
+
+  # table_column_to_array: unique=false, exclude_NA=false, numeric index,
+  # backslash column name, stdin ('-' and redirected), reserved prefix, strict bools.
+  local -a vals=()
+  local ctbl=$'subject\ta\\tb\nsub-01\tNA\nsub-01\tv1\nsub-02\tv1'
+  libBIDSsh_table_column_to_array "$ctbl" "subject" vals false true
+  assert_equals "sub-01 sub-01 sub-02" "${vals[*]}" "unique=false keeps duplicates" || return 1
+  libBIDSsh_table_column_to_array "$ctbl" 'a\tb' vals true false
+  assert_equals "NA v1" "${vals[*]}" "backslash column resolved via ENVIRON and exclude_NA=false keeps NA" || return 1
+  libBIDSsh_table_column_to_array "$ctbl" "1" vals true true
+  assert_equals "sub-01 sub-02" "${vals[*]}" "valid 1-based numeric index works" || return 1
+  libBIDSsh_table_column_to_array - "subject" vals false true <<<"$ctbl"
+  assert_equals "sub-01 sub-01 sub-02" "${vals[*]}" "column_to_array '-' stdin works" || return 1
+  libBIDSsh_table_column_to_array "subject" vals < <(printf '%s\n' "$ctbl")
+  assert_equals "sub-01 sub-02" "${vals[*]}" "column_to_array piped stdin (2 args) works" || return 1
+  libBIDSsh_table_column_to_array "subject" vals false < <(printf '%s\n' "$ctbl")
+  assert_equals "sub-01 sub-01 sub-02" "${vals[*]}" "column_to_array piped stdin (3 args) works" || return 1
+  rc=0; libBIDSsh_table_column_to_array "$ctbl" "subject" vals yes true 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "column_to_array rejects invalid boolean 'yes'" || return 1
+  rc=0; libBIDSsh_table_column_to_array "$ctbl" "subject" vals true 1 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "column_to_array rejects invalid boolean '1'" || return 1
+  rc=0; libBIDSsh_table_column_to_array "$ctbl" "subject" vals true true extra 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "column_to_array rejects extra 6th arg" || return 1
+  local -a _libbidssh_c2a_bad=()
+  rc=0; libBIDSsh_table_column_to_array "$ctbl" "subject" _libbidssh_c2a_bad 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "column_to_array refuses _libbidssh_c2a_ prefix" || return 1
+
+  # table_iterator: version sort, numeric sort index, first duplicate wins,
+  # --reverse, --no-sort, --no-sort --reverse, --var (small + >8192B), reset,
+  # exit 1 (EOF) vs exit 2 (errors), and sort failure propagation.
+  local itbl=$'run\tsubject\nrun-10\tsub-02\nrun-2\tsub-01\nrun-1\tsub-03'
+  declare -A row=()
+  local seq=""
+  while libBIDSsh_table_iterator "$itbl" row "run"; do seq+="${row[run]} "; done
+  assert_equals "run-1 run-2 run-10 " "$seq" "iterator uses version sort (run-2 < run-10)" || return 1
+
+  seq=""
+  while libBIDSsh_table_iterator "$itbl" row "2"; do seq+="${row[subject]} "; done
+  assert_equals "sub-01 sub-02 sub-03 " "$seq" "iterator supports 1-based numeric sort index" || return 1
+
+  seq=""
+  while libBIDSsh_table_iterator "$itbl" row --no-sort; do seq+="${row[run]} "; done
+  assert_equals "run-10 run-2 run-1 " "$seq" "--no-sort keeps original table order" || return 1
+
+  seq=""
+  while libBIDSsh_table_iterator "$itbl" row --no-sort --reverse; do seq+="${row[run]} "; done
+  assert_equals "run-1 run-2 run-10 " "$seq" "--no-sort --reverse reverses original order" || return 1
+
+  # Duplicate header: first column wins.
+  local duptbl=$'subject\tsubject\nfirst\tsecond'
+  libBIDSsh_table_iterator "$duptbl" row "subject"
+  assert_equals "first" "${row[subject]}" "iterator first duplicate header wins" || return 1
+  libBIDSsh_table_iterator_reset row
+
+  # --var mode (small and >8192-byte table) + table_iterator_reset clears state.
+  seq=""
+  while libBIDSsh_table_iterator --var itbl row "run"; do
+    seq+="${row[run]} "
+    [[ "${row[run]}" == "run-1" ]] && break
+  done
+  assert_equals "1" "${_LIBBIDSSH_ITER_POS[row]:-0}" "cursor saved after break" || return 1
+  libBIDSsh_table_iterator_reset row
+  assert_equals "MISSING" "${_LIBBIDSSH_ITER_POS[row]:-MISSING}" "iterator_reset clears _LIBBIDSSH_ITER_* state" || return 1
+  seq=""
+  while libBIDSsh_table_iterator --var itbl row "run"; do seq+="${row[run]} "; done
+  assert_equals "run-1 run-2 run-10 " "$seq" "--var restarts from row 0 after reset" || return 1
+
+  local bigtbl=$'id\tpad\n' pad
+  printf -v pad '%0100d' 0
+  local k
+  for ((k = 1; k <= 100; k++)); do bigtbl+="${k}"$'\t'"${pad}"$'\n'; done
+  local big_n=0
+  while libBIDSsh_table_iterator --var bigtbl row --no-sort; do big_n=$((big_n + 1)); done
+  assert_equals "100" "$big_n" "--var iterates >8192-byte table cleanly" || return 1
+
+  # Regression: --var unset variable under set -u returns 1 (EOF), same-name and
+  # declare -A table_var return 2 (error), and equal-length >8192B overwrite restarts.
+  unset unset_iter_tbl 2>/dev/null || true
+  rc=0; libBIDSsh_table_iterator --var unset_iter_tbl row || rc=$?
+  assert_equals "1" "$rc" "--var unset variable under set -u returns 1 (EOF)" || return 1
+  rc=0; libBIDSsh_table_iterator --var row row 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "--var with same table_var and arr_ref returns 2" || return 1
+  declare -A assoc_tbl=([k]="v")
+  rc=0; libBIDSsh_table_iterator --var assoc_tbl row 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "--var with declare -A table_var returns 2" || return 1
+  assert_equals "v" "${assoc_tbl[k]}" "--var rejects declare -A without mutating it" || return 1
+  rc=0; libBIDSsh_table_iterator --var _libbidssh_eq_bad row 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "--var with reserved _libbidssh_eq_ prefix returns 2" || return 1
+
+  local eq_t1=$'subject\tpad\n' eq_t2=$'subject\tpad\n' eq_row
+  for ((k = 1; k <= 500; k++)); do
+    printf -v eq_row 'sub-A%03d\t0123456789abcdef\n' "$k"
+    eq_t1+="$eq_row"
+    printf -v eq_row 'sub-B%03d\t0123456789abcdef\n' "$k"
+    eq_t2+="$eq_row"
+  done
+  assert_equals "${#eq_t1}" "${#eq_t2}" "equal-length >8192B test tables match in size" || return 1
+  libBIDSsh_table_iterator --var eq_t1 row --no-sort
+  assert_equals "sub-A001" "${row[subject]}" "first row of eq_t1 is sub-A001" || return 1
+  eq_t1="$eq_t2"
+  libBIDSsh_table_iterator --var eq_t1 row --no-sort
+  assert_equals "sub-B001" "${row[subject]}" "overwriting >8192B --var with equal-length table restarts at sub-B001" || return 1
+  libBIDSsh_table_iterator_reset row
+
+  # Exit code 1 (normal EOF) vs 2 (errors) + stale row cleared on error.
+  rc=0; libBIDSsh_table_iterator $'a\tb' row || rc=$?
+  assert_equals "1" "$rc" "header-only table returns 1 (EOF)" || return 1
+  rc=0; libBIDSsh_table_iterator $'\t\t' row || rc=$?
+  assert_equals "1" "$rc" "all-tab header returns 1 (EOF)" || return 1
+
+  row=([stale]="x")
+  rc=0; libBIDSsh_table_iterator "$itbl" row "no_such_col" 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "unknown sort column returns 2" || return 1
+  assert_equals "0" "${#row[@]}" "unknown sort column clears stale row" || return 1
+
+  row=([stale]="x")
+  rc=0; libBIDSsh_table_iterator "$itbl" row --bogus 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "unknown option returns 2" || return 1
+  assert_equals "0" "${#row[@]}" "unknown option clears stale row" || return 1
+
+  rc=0; libBIDSsh_table_iterator "$itbl" row --no-sort "run" 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "--no-sort with sort column returns 2" || return 1
+  rc=0; libBIDSsh_table_iterator "$itbl" 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "missing arr_ref returns 2" || return 1
+
+  # Sort failure propagates exit code 2 instead of silently returning 0 rows.
+  local badsort="${test_tmpdir}/badsort"
+  mkdir -p "$badsort"
+  printf '#!/bin/sh\nexit 2\n' >"${badsort}/sort"
+  chmod +x "${badsort}/sort"
+  rc=0
+  PATH="${badsort}:${PATH}" libBIDSsh_table_iterator "$itbl" row "run" 2>/dev/null || rc=$?
+  assert_equals "2" "$rc" "failing sort propagates exit 2" || return 1
+
+  assert_contains "Usage:" "$(libBIDSsh_table_iterator --help)" "table_iterator --help works" || return 1
+  assert_contains "Usage: libBIDSsh_table_iterator_reset" "$(libBIDSsh_table_iterator_reset --help)" \
+    "table_iterator_reset --help works" || return 1
+  rc=0; libBIDSsh_table_iterator_reset 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "table_iterator_reset with 0 args returns 1" || return 1
+  return 0
+}
+
+test_internal_helpers_direct() {
+  local res rc
+  _libBIDSsh_normalize_path "" res
+  assert_equals "." "$res" "normalize empty -> ." || return 1
+  _libBIDSsh_normalize_path "/" res
+  assert_equals "/" "$res" "normalize / -> /" || return 1
+  _libBIDSsh_normalize_path "///" res
+  assert_equals "/" "$res" "normalize /// -> /" || return 1
+  _libBIDSsh_normalize_path "./ds//sub-01/./anat/" res
+  assert_equals "ds/sub-01/anat" "$res" "normalize collapses //, ./, trailing /" || return 1
+  _libBIDSsh_normalize_path "/a/b/." res
+  assert_equals "/a/b" "$res" "normalize strips trailing /." || return 1
+  rc=0; _libBIDSsh_normalize_path "a" 2>/dev/null || rc=$?
+  assert_equals "1" "$rc" "normalize wrong arg count returns 1" || return 1
+
+  _libBIDSsh_relative_path "ds//sub-01/anat/x.nii" "./ds/" res
+  assert_equals "sub-01/anat/x.nii" "$res" "relative_path equivalent spellings" || return 1
+  _libBIDSsh_relative_path "/a/b.nii" "/" res
+  assert_equals "a/b.nii" "$res" "relative_path below /" || return 1
+  _libBIDSsh_relative_path "sub-01/x.nii" "." res
+  assert_equals "sub-01/x.nii" "$res" "relative_path below ." || return 1
+  rc=0; _libBIDSsh_relative_path "/other/x.nii" "/ds" res || rc=$?
+  assert_equals "1" "$rc" "relative_path outside root returns 1" || return 1
+  assert_equals "" "$res" "relative_path outside root sets empty" || return 1
+  rc=0; _libBIDSsh_relative_path "ds/../ds/x.nii" "ds" res || rc=$?
+  assert_equals "1" "$rc" "relative_path rejects .. component" || return 1
+
+  # Direct _libBIDSsh_iterator_clear removes state keys.
+  local tbl=$'a\n1\n2'
+  declare -A ic_row=()
+  libBIDSsh_table_iterator "$tbl" ic_row
+  assert_equals "1" "${_LIBBIDSSH_ITER_POS[ic_row]:-}" "state present before clear" || return 1
+  _libBIDSsh_iterator_clear "ic_row"
+  assert_equals "NONE" "${_LIBBIDSSH_ITER_POS[ic_row]:-NONE}" "_libBIDSsh_iterator_clear removes POS" || return 1
+  assert_equals "NONE" "${_LIBBIDSSH_ITER_ROWS[ic_row:0]:-NONE}" "_libBIDSsh_iterator_clear removes ROWS" || return 1
+  return 0
 }
 
 echo "Starting libBIDS.sh test suite..."
@@ -1858,6 +2928,17 @@ run_test "Public API: libBIDSsh_apply_bidsignore" test_apply_bidsignore
 run_test "Public API: libBIDSsh_apply_bidsignore empty fields" test_apply_bidsignore_empty_fields
 run_test "Public API: libBIDSsh_apply_bidsignore root spelling" test_apply_bidsignore_root_spelling
 run_test "Main block: direct execution" test_main_entrypoint
+run_test "Hygiene: sourcing safety, shopt, re-sourcing, and version guard" test_sourcing_safety_and_shopt_hygiene
+run_test "Hygiene: caller IFS safety" test_caller_ifs_safety
+run_test "Security: nameref validation, type checks, and collisions" test_nameref_security_and_collisions
+run_test "Public API: libBIDSsh_parse_filename edge cases" test_parse_filename_edge_cases
+run_test "Public API: custom entities overrides and validation" test_custom_entities_overrides_and_validation
+run_test "BIDS coverage: raw schema additions and derivatives" test_bids_raw_and_derivative_coverage
+run_test "Public API: JSON exact-stem join and BIDS inheritance" test_json_sidecar_exact_and_inheritance
+run_test "Public API: JSON 0-byte, multi-doc, and error paths" test_json_empty_and_multidoc_errors
+run_test "Public API: .bidsignore compiler edge cases and symlinks" test_bidsignore_edge_cases_and_symlinks
+run_test "Public API: uniform aliases, stdin/pipelines, and strict errors" test_uniform_api_and_pipelines
+run_test "Internal: normalize_path, relative_path, and iterator_clear" test_internal_helpers_direct
 
 echo "---"
 echo "Test summary:"

@@ -7,6 +7,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 permissions:
   contents: read
 
@@ -18,27 +22,34 @@ jobs:
       fail-fast: false
       matrix:
         # bash: "system" uses the runner's bash; a version number builds that
-        # GNU bash release from source (cached). awk: the apt package that
-        # provides "awk" first in PATH.
+        # GNU bash release from source (cached). awk: the implementation placed
+        # first in PATH ("gawk-posix" wraps "gawk --posix").
         bash: [system, '4.3']
-        awk: [gawk, mawk]
+        awk: [gawk, mawk, original-awk, gawk-posix]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: true
 
       - name: Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq jq "${{ matrix.awk }}"
           mkdir -p "$RUNNER_TEMP/bin"
-          ln -sf "$(command -v "${{ matrix.awk }}")" "$RUNNER_TEMP/bin/awk"
+          if [[ "${{ matrix.awk }}" == "gawk-posix" ]]; then
+            sudo apt-get install -y -qq jq gawk
+            gawk_bin="$(command -v gawk)"
+            printf '#!/bin/sh\nexec "%s" --posix "$@"\n' "$gawk_bin" >"$RUNNER_TEMP/bin/awk"
+            chmod +x "$RUNNER_TEMP/bin/awk"
+          else
+            sudo apt-get install -y -qq jq "${{ matrix.awk }}"
+            ln -sf "$(command -v "${{ matrix.awk }}")" "$RUNNER_TEMP/bin/awk"
+          fi
           echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
 
       - name: Cache bash ${{ matrix.bash }}
         if: matrix.bash != 'system'
         id: cache-bash
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/bash-${{ matrix.bash }}
           key: bash-${{ matrix.bash }}-${{ runner.os }}-v1
@@ -46,8 +57,15 @@ jobs:
       - name: Build bash ${{ matrix.bash }}
         if: matrix.bash != 'system' && steps.cache-bash.outputs.cache-hit != 'true'
         run: |
-          curl -sSfL "https://ftpmirror.gnu.org/bash/bash-${{ matrix.bash }}.tar.gz" | tar xz
-          cd "bash-${{ matrix.bash }}"
+          tarball="$RUNNER_TEMP/bash-${{ matrix.bash }}.tar.gz"
+          curl -sSfL -o "$tarball" "https://ftpmirror.gnu.org/bash/bash-${{ matrix.bash }}.tar.gz"
+          case "${{ matrix.bash }}" in
+            4.3) expected_sha256="afc687a28e0e24dc21b988fa159ff9dbcf6b7caa92ade8645cc6d5605cd024d4" ;;
+            *) echo "::error::No verified SHA-256 configured for bash ${{ matrix.bash }}"; exit 1 ;;
+          esac
+          printf '%s  %s\n' "$expected_sha256" "$tarball" | sha256sum -c -
+          tar -xzf "$tarball" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/bash-${{ matrix.bash }}"
           # Old bash sources do not build with the strict defaults of new GCC.
           ./configure --prefix="$HOME/bash-${{ matrix.bash }}" --without-bash-malloc \
             CFLAGS="-O2 -std=gnu89 -Wno-implicit-function-declaration -Wno-implicit-int -Wno-incompatible-pointer-types -Wno-int-conversion" >/dev/null
@@ -61,31 +79,250 @@ jobs:
       - name: Show versions
         run: |
           bash --version | head -n 1
-          awk -W version 2>/dev/null | head -n 1 || awk --version | head -n 1
+          (awk -W version 2>/dev/null || awk --version 2>/dev/null || awk -version 2>/dev/null) | head -n 1
           jq --version
           git -C bids-examples log -1 --format='bids-examples %h %cs'
 
       - name: Unit tests
-        run: bash ./test_libBIDS.sh
+        run: |
+          set -o pipefail
+          bash ./test_libBIDS.sh | tee "$RUNNER_TEMP/test.out"
+          if ! grep -qE '^Skipped:[[:space:]]+0$' "$RUNNER_TEMP/test.out"; then
+            echo "::error::Expected 0 skipped tests when jq is installed"
+            exit 1
+          fi
 
       - name: Parse every bids-examples dataset
         run: |
-          rc=0
-          for d in bids-examples/*/; do
-            [[ "$(basename "$d")" == node_modules ]] && continue
-            if ! out=$(bash ./libBIDS.sh "$d" 2>&1 >/dev/null); then
-              echo "::error::${d}: parser failed"; rc=1
-            elif [[ -n "$out" ]]; then
-              echo "::error::${d}: parser wrote to stderr: ${out}"; rc=1
-            fi
-          done
-          exit "$rc"
+          bash -e <<'SCRIPT'
+          source ./libBIDS.sh
 
-  shellcheck:
+          check_tsv() {
+            local file="$1" label="$2"
+            awk -F'\t' -v label="$label" '
+              BEGIN { failed = 0 }
+              NR == 1 {
+                hnf = NF
+                if (hnf < 6) {
+                  print label ": header has too few columns (" hnf ")" | "cat 1>&2"
+                  close("cat 1>&2")
+                  failed = 1
+                  exit 1
+                }
+                next
+              }
+              NF != hnf {
+                print label ": row " NR " has " NF " columns, expected " hnf | "cat 1>&2"
+                close("cat 1>&2")
+                failed = 1
+                exit 1
+              }
+              END {
+                if (failed) exit 1
+                if (NR < 2) {
+                  print label ": expected at least 1 data row, got " (NR - 1) | "cat 1>&2"
+                  close("cat 1>&2")
+                  exit 1
+                }
+              }
+            ' "$file"
+          }
+
+          rc=0
+          checked=0
+          tsv_file="$RUNNER_TEMP/bids.tsv"
+          err_file="$RUNNER_TEMP/bids.err"
+          pipe_file="$RUNNER_TEMP/bids_pipe.tsv"
+
+          for d in bids-examples/*/; do
+            # Skip non-dataset directories (e.g. docs/, tools/, node_modules/).
+            [[ -f "${d}dataset_description.json" ]] || continue
+            checked=$((checked + 1))
+
+            for mode in default no-bidsignore; do
+              if [[ "$mode" == "default" ]]; then
+                if ! bash ./libBIDS.sh "$d" >"$tsv_file" 2>"$err_file"; then
+                  echo "::error::${d} (${mode}): parser failed: $(cat "$err_file")"
+                  rc=1
+                  continue
+                fi
+              else
+                if ! bash ./libBIDS.sh --no-bidsignore "$d" >"$tsv_file" 2>"$err_file"; then
+                  echo "::error::${d} (${mode}): parser failed: $(cat "$err_file")"
+                  rc=1
+                  continue
+                fi
+              fi
+
+              if [[ -s "$err_file" ]]; then
+                echo "::error::${d} (${mode}): parser wrote to stderr: $(cat "$err_file")"
+                rc=1
+              fi
+
+              if ! check_tsv "$tsv_file" "${d} (${mode})"; then
+                rc=1
+                continue
+              fi
+
+              if [[ "$mode" == "default" ]]; then
+                table_data="$(<"$tsv_file")"
+                if ! linked="$(libBIDSsh_table_link_json "$table_data" 2>"$err_file")"; then
+                  echo "::error::${d}: link_json failed: $(cat "$err_file")"
+                  rc=1
+                elif [[ -s "$err_file" ]]; then
+                  echo "::error::${d}: link_json wrote to stderr: $(cat "$err_file")"
+                  rc=1
+                elif ! cleaned="$(libBIDSsh_table_drop_na_columns "$linked" 2>"$err_file")"; then
+                  echo "::error::${d}: drop_na_columns failed: $(cat "$err_file")"
+                  rc=1
+                elif [[ -s "$err_file" ]]; then
+                  echo "::error::${d}: drop_na_columns wrote to stderr: $(cat "$err_file")"
+                  rc=1
+                else
+                  printf '%s\n' "$cleaned" >"$pipe_file"
+                  if ! check_tsv "$pipe_file" "${d} (link_json -> drop_na_columns)"; then
+                    rc=1
+                  fi
+                fi
+              fi
+            done
+          done
+
+          echo "Checked ${checked} BIDS datasets."
+          if ((checked < 100)); then
+            echo "::error::Expected at least 100 bids-examples datasets, found ${checked}"
+            rc=1
+          fi
+          exit "$rc"
+          SCRIPT
+
+  test-no-jq:
+    name: bash system / no jq
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - name: shellcheck
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+
+      - name: Remove jq
+        run: |
+          sudo apt-get remove -y -qq jq
+          if command -v jq >/dev/null 2>&1; then
+            echo "::error::jq is still present at $(command -v jq)"
+            exit 1
+          fi
+
+      - name: Unit tests without jq
+        run: |
+          set -o pipefail
+          bash ./test_libBIDS.sh | tee "$RUNNER_TEMP/test_nojq.out"
+          if ! grep -qE '^Failed:[[:space:]]+0$' "$RUNNER_TEMP/test_nojq.out"; then
+            echo "::error::Unit tests failed without jq"
+            exit 1
+          fi
+
+      - name: Core pipeline without jq
+        run: |
+          bash -euo pipefail <<'SCRIPT'
+          source ./libBIDS.sh
+          table=$(libBIDSsh_parse_bids_to_table bids-examples/ds001)
+          cleaned=$(libBIDSsh_table_drop_na_columns "$table")
+          filtered=$(libBIDSsh_table_filter "$cleaned" -r "suffix:^bold$" -c "subject,run,path")
+          declare -a subjects=()
+          libBIDSsh_table_column_to_array "$filtered" "subject" subjects
+          ((${#subjects[@]} == 16))
+          declare -A row=()
+          count=0
+          while libBIDSsh_table_iterator "$filtered" row subject run; do
+            count=$((count + 1))
+          done
+          ((count > 0))
+          SCRIPT
+
+  lint:
+    name: shellcheck & tooling checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq jq shellcheck
+
+      - name: ShellCheck
         run: |
           shellcheck --version | head -n 2
           shellcheck -S warning libBIDS.sh test_libBIDS.sh generate_entity_patterns.sh
+
+      - name: Validate custom entity template
+        run: |
+          jq -e '
+            (.entities | type == "array")
+            and (.entities | length > 0)
+            and all(.entities[]; (.key | type == "string" and length > 0) and (.name | type == "string" and length > 0))
+          ' custom/custom_entities.json.tpl >/dev/null
+
+      - name: Smoke-test generate_entity_patterns.sh
+        run: |
+          bash -n generate_entity_patterns.sh
+          smoke_dir="$RUNNER_TEMP/gen_smoke"
+          mkdir -p "$smoke_dir"
+          cat >"$smoke_dir/schema.json" <<'JSON'
+          {
+            "bids_version": "1.11.2",
+            "schema_version": "2.0.0",
+            "rules": {
+              "entities": ["subject", "session"],
+              "directories": {
+                "raw": {
+                  "code": { "name": "code", "opaque": true },
+                  "sourcedata": { "name": "sourcedata", "opaque": true },
+                  "derivatives": { "name": "derivatives", "opaque": true }
+                }
+              },
+              "files": {
+                "common": {
+                  "core": [
+                    { "path": "dataset_description.json" },
+                    { "path": "genetic_info.json" }
+                  ],
+                  "tables": [
+                    { "stem": "participants" },
+                    { "stem": "samples" }
+                  ]
+                }
+              }
+            },
+            "objects": {
+              "entities": {
+                "subject": { "name": "sub" },
+                "session": { "name": "ses" }
+              },
+              "suffixes": {
+                "T1w": { "value": "T1w" },
+                "bold": { "value": "bold" }
+              },
+              "extensions": {
+                "nii_gz": { "value": ".nii.gz" },
+                "json": { "value": ".json" },
+                "ds": { "value": ".ds/" },
+                "any": { "value": ".*" },
+                "dir": { "value": "/" }
+              },
+              "datatypes": {
+                "anat": { "value": "anat" },
+                "func": { "value": "func" }
+              }
+            }
+          }
+          JSON
+          out=$("$GITHUB_WORKSPACE/generate_entity_patterns.sh" "$smoke_dir/schema.json")
+          grep -q '_LIBBIDSSH_STANDARD_ENTITY_KEYS' <<<"$out"
+          grep -q 'entities_name_order' <<<"$out"
+          grep -q 'combined suffixes alternation' <<<"$out"
+          grep -q 'combined extensions alternation' <<<"$out"
+          grep -q 'combined ext_regex' <<<"$out"
+          grep -q 'datatype regex' <<<"$out"
+          grep -q 'used_keys' <<<"$out"
+          grep -q 'used_names' <<<"$out"
